@@ -5,6 +5,7 @@
 #include "../src/clipboard_shelf.h"
 #include "../src/sharex_import.h"
 #include "../src/cursor_video.h"
+#include "../src/settings_dialog.h"
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shlobj.h>
@@ -214,6 +215,7 @@ bool CombineBusy() { return false; }
 bool IsVideoFile(const std::wstring&) { return false; }
 void OpenVideoEditor(const std::wstring&) { ++test::forbiddenCalls; }
 bool VideoEditorBusy() { return false; }
+void OpenSettingsDialog(SettingsTab) { ++test::forbiddenCalls; }
 namespace updater {
 bool Checking() { return false; }
 bool Downloading() { return false; }

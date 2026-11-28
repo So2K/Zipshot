@@ -36,7 +36,7 @@ inline const wchar_t* Tr(const wchar_t* ru, const wchar_t* en) { return IsEnglis
 // Commands shared by hotkeys, tray and the main window.
 enum Cmd { C_Full = 1, C_Region, C_Window, C_Video, C_Gif, C_Folder, C_Settings, C_Rehook, C_EditLast, C_Quit, C_ShowMain,
            C_ImportShareX, C_LangRu, C_LangEn, C_ActiveMonitor, C_ToggleAutostart, C_LastRegion, C_ToggleSound,
-           C_CheckUpdate, C_InstallUpdate };
+           C_CheckUpdate, C_InstallUpdate, C_OpenSettings, C_OpenHotkeys };
 void RunCommand(int cmd);
 struct HotkeyInfo { std::wstring keys, description; bool registered; };
 std::vector<HotkeyInfo> HotkeyStatus();

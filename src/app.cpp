@@ -5,6 +5,7 @@
 #include "encoded_png.h"
 #include "updater.h"
 #include "video_editor.h"
+#include "settings_dialog.h"
 #include <ole2.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -347,6 +348,12 @@ void Run(int cmd) {
     case C_Settings:
         ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + ExeDir() + L"\\zipshot.ini\"").c_str(), nullptr, SW_SHOWNORMAL);
         break;
+    case C_OpenSettings:
+        OpenSettingsDialog(ST_General);
+        break;
+    case C_OpenHotkeys:
+        OpenSettingsDialog(ST_Hotkeys);
+        break;
     case C_Rehook:
         RegisterHotkeys();
         if (g_failedHotkeys.empty()) Balloon(Tr(L"Все хоткеи активны", L"All hotkeys are active"), NIIF_INFO);
@@ -414,7 +421,8 @@ void ShowMenu() {
     AppendMenuW(m, MF_STRING | (g_lastPath.empty() ? MF_GRAYED : 0), C_EditLast,
                 Tr(L"Редактировать последний", L"Edit last screenshot"));
     AppendMenuW(m, MF_STRING, C_Folder, Tr(L"Папка со скриншотами...", L"Screenshots folder..."));
-    AppendMenuW(m, MF_STRING, C_Settings, Tr(L"Настройки (zipshot.ini)", L"Settings (zipshot.ini)"));
+    AppendMenuW(m, MF_STRING, C_OpenSettings, Tr(L"Настройки...", L"Settings..."));
+    AppendMenuW(m, MF_STRING, C_OpenHotkeys, Tr(L"Настройки хоткеев...", L"Hotkey settings..."));
     AppendMenuW(m, MF_STRING, C_ImportShareX, Tr(L"Импорт настроек из ShareX", L"Import ShareX settings"));
     HMENU lang = CreatePopupMenu();
     AppendMenuW(lang, MF_STRING | (IsEnglish() ? 0 : MF_CHECKED), C_LangRu, L"Русский");
@@ -730,6 +738,11 @@ std::vector<HotkeyInfo> HotkeyStatus() {
     std::vector<HotkeyInfo> v;
     for (const Bound& b : g_bound) v.push_back({HotkeyDisplayText(b.mods, b.vk), Tr(b.job->ru, b.job->en), b.ok});
     return v;
+}
+
+void ReloadHotkeys() {
+    RegisterHotkeys();
+    MainWindowRefresh();
 }
 
 void RunOnMain(std::function<void()> fn) {

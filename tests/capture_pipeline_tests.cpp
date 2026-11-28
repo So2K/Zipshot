@@ -5,6 +5,7 @@
 #include "../src/sharex_import.h"
 #include "../src/capture_ext.h"
 #include "../src/encoded_png.h"
+#include "../src/settings_dialog.h"
 #include <ole2.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -91,6 +92,7 @@ bool CombineBusy() { Forbidden(); }
 bool IsVideoFile(const std::wstring&) { return false; }
 void OpenVideoEditor(const std::wstring&) { Forbidden(); }
 bool VideoEditorBusy() { return false; }
+void OpenSettingsDialog(SettingsTab) { Forbidden(); }
 namespace updater {
 void CleanupOldExe() { Forbidden(); }
 void Check(bool) { Forbidden(); }

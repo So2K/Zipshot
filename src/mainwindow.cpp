@@ -6,6 +6,7 @@
 #include "sharex_import.h"
 #include "updater.h"
 #include "video_editor.h"
+#include "settings_dialog.h"
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shlobj.h>
@@ -51,7 +52,7 @@ const Item kItems[] = {
     {L"Задачи после загрузки", L"After upload tasks", 205, true, A_None},
     {L"Места назначения", L"Destinations", 206, true, A_None},
     {nullptr, nullptr, 0, false, A_None},
-    {L"Настройки приложения...", L"Application settings...", 207, true, A_AppSettings},
+    {L"Настройки приложения...", L"Application settings...", 207, false, A_AppSettings},
     {L"Настройки задач...", L"Task settings...", 208, false, A_Settings},
     {L"Настройки хоткеев...", L"Hotkey settings...", 209, false, A_Hotkeys},
     {L"Настройки мест назначения...", L"Destination settings...", 210, false, A_None},
@@ -1615,20 +1616,11 @@ void ShowSubmenu(int i) {
 void Activate(int i) {
     switch (kItems[i].act) {
     case A_Capture:
-    case A_AfterCapture:
-    case A_AppSettings: ShowSubmenu(i); break;
-    case A_Settings: RunCommand(C_Settings); break;
+    case A_AfterCapture: ShowSubmenu(i); break;
+    case A_AppSettings: OpenSettingsDialog(ST_General); break;
+    case A_Settings: OpenSettingsDialog(ST_Capture); break;
     case A_Folder: RunCommand(C_Folder); break;
-    case A_Hotkeys:
-        RefreshRows();
-        g_mw->showTable = !g_mw->showTable;
-        LayoutToolbar();
-        if (!GridMode()) {
-            g_mw->flash = 6;
-            SetTimer(g_mw->hwnd, kTimerFlash, 150, nullptr);
-        }
-        InvalidateRect(g_mw->hwnd, nullptr, FALSE);
-        break;
+    case A_Hotkeys: OpenSettingsDialog(ST_Hotkeys); break;
     case A_About: {
         std::wstring about = std::wstring(L"Zipshot ") + updater::kAppVersion +
             Tr(L" — нативная замена ShareX\n\n"
