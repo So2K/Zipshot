@@ -5,6 +5,7 @@
 #include "../src/sharex_import.h"
 #include "../src/cursor_video.h"
 #include "../src/wasapi_audio.h"
+#include "../src/gpu_recorder.h"
 #include <dxgi.h>
 #include <wrl/client.h>
 #include <wincodec.h>
@@ -238,6 +239,17 @@ Result RenderPrepared(const std::wstring& ffmpeg, const PreparedSource& source,
     return Render(ffmpeg, source.state_->source, source.state_->track, out, forceAll);
 }
 }  // namespace cursor_video
+
+namespace gpu_recorder {
+struct Recorder::Impl {};
+Recorder::Recorder() = default;
+Recorder::~Recorder() = default;
+bool Recorder::Start(const std::wstring&, const Config&) { return false; }
+void Recorder::SetPaused(bool) {}
+bool Recorder::Stop() { return false; }
+std::wstring Recorder::EncoderName() const { return L""; }
+int CqToMfQuality(int cq) { return 75 - cq / 2; }
+}  // namespace gpu_recorder
 
 #define GetTickCount test::Time
 #define GetCursorInfo test::Cursor

@@ -3,6 +3,7 @@
 #include "sharex_import.h"
 #include "cursor_video.h"
 #include "wasapi_audio.h"
+#include "gpu_recorder.h"
 #include <dxgi.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -32,6 +33,7 @@ struct RecCfg {
     std::wstring preset = L"ultrafast", dither = L"sierra2_4a", stats = L"full";
     std::wstring audio;               // dshow device name, empty = no audio (ShareX AudioSource)
     std::wstring audioCodec = L"aac"; // aac | opus | mp3
+    std::wstring backend = L"auto";   // auto | gpu_native | ffmpeg
     int audioBitrate = 128;           // kbps
     int startDelayMs = 0;             // ShareX ScreenRecordStartDelay (seconds in the ini)
     bool autoStart = true;            // ShareX ScreenRecordAutoStart: false = show the panel with Start first
@@ -62,6 +64,7 @@ RecCfg LoadRecCfg() {
     c.audio = IniString(L"record", L"AudioSource", L"");
     c.audio.erase(std::remove(c.audio.begin(), c.audio.end(), L'"'), c.audio.end());
     c.audioCodec = Pick(IniString(L"record", L"AudioCodec", L""), {L"aac", L"opus", L"mp3"}, L"aac");
+    c.backend = Pick(IniString(L"record", L"Backend", L""), {L"auto", L"gpu_native", L"ffmpeg"}, L"auto");
     c.audioBitrate = std::clamp(IniInt(L"record", L"AudioBitrate", c.audioBitrate), 32, 512);
     c.startDelayMs = std::clamp((int)(_wtof(IniString(L"record", L"StartDelay", L"0").c_str()) * 1000 + .5), 0, 600000);
     c.autoStart = IniInt(L"record", L"AutoStart", 1) != 0;
@@ -81,12 +84,15 @@ struct Rec {
     bool gif = false;
     bool aborted = false;
     RState state = RS_Waiting;
-    RECT r{};
+    RECT r{}, monitor{};
     Proc cur;                       // ffmpeg writing the current segment
     std::vector<Proc> closing;      // segments told to finish (pause), joined on stop
     std::vector<std::wstring> segs; // segment files in order
     std::vector<std::wstring> audioSegs;  // optional WASAPI WAV segments aligned with segs
     std::shared_ptr<wasapi_audio::Recorder> audioRec;
+    std::shared_ptr<gpu_recorder::Recorder> gpuRec;
+    std::wstring gpuMp4Path;
+    bool usingGpuNative = false;
     wasapi_audio::Mode audioMode = wasapi_audio::Mode::None;
     bool audioMuted = false;
     std::wstring out, ffmpeg, base;
@@ -95,6 +101,8 @@ struct Rec {
     DWORD segStart = 0, recordedMs = 0, countdownEnd = 0;
     int shownCount = -1;
     HWND frame = nullptr, panel = nullptr;
+    HFONT panelFont = nullptr, hintFont = nullptr;
+    int panelFontH = 0;
     bool followEnabled = false, followHotkey = false, cursorLimitReached = false;
     std::vector<cursor_follow::Sample> cursorSamples;
     size_t segmentSampleStart = 0;
@@ -150,20 +158,23 @@ bool RunAndWait(const std::wstring& cmdline) {
     return code == 0;
 }
 
-// Index of the monitor among adapter 0's outputs, as ddagrab counts them; -1 if it is elsewhere.
-int DdaOutputIndex(const RECT& mon) {
+// Multi-adapter DXGI lookup: scans ALL adapters (handles dual-GPU / iGPU+dGPU laptops and multi-monitor rigs).
+struct DdaTarget { int adapter = -1, output = -1; };
+DdaTarget FindDdaTarget(const RECT& mon) {
     ComPtr<IDXGIFactory1> f;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) return -1;
-    ComPtr<IDXGIAdapter1> a;
-    if (FAILED(f->EnumAdapters1(0, &a))) return -1;
-    ComPtr<IDXGIOutput> o;
-    for (UINT i = 0; a->EnumOutputs(i, &o) != DXGI_ERROR_NOT_FOUND; ++i) {
-        DXGI_OUTPUT_DESC d;
-        o->GetDesc(&d);
-        if (EqualRect(&d.DesktopCoordinates, &mon)) return (int)i;
-        o.Reset();
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) return {};
+    for (UINT ai = 0;; ++ai) {
+        ComPtr<IDXGIAdapter1> a;
+        if (f->EnumAdapters1(ai, &a) == DXGI_ERROR_NOT_FOUND) break;
+        for (UINT oi = 0;; ++oi) {
+            ComPtr<IDXGIOutput> o;
+            if (a->EnumOutputs(oi, &o) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_OUTPUT_DESC d{};
+            if (SUCCEEDED(o->GetDesc(&d)) && EqualRect(&d.DesktopCoordinates, &mon))
+                return {(int)ai, (int)oi};
+        }
     }
-    return -1;
+    return {};
 }
 
 std::wstring Q(const std::wstring& s) { return L"\"" + s + L"\""; }
@@ -188,28 +199,35 @@ bool NormalizeRecordingRect(RECT& r, const RECT& monitor) {
     return true;
 }
 
-void BuildVariants(RECT mon, int outIdx) {
+void BuildVariants(RECT mon, DdaTarget ddaTarget) {
     int w = g.r.right - g.r.left, h = g.r.bottom - g.r.top;
     const RecCfg& c = g.cfg;
     int fps = g.gif ? c.gifFps : c.videoFps;
     int mouse = c.cursor ? 1 : 0;
     wchar_t buf[512];
-    std::wstring dda, gdi;
-    if (outIdx >= 0) {
+    std::wstring dda, ddaHwInit, gdi;
+    if (ddaTarget.output >= 0) {
+        if (ddaTarget.adapter > 0)
+            ddaHwInit = L"-init_hw_device d3d11va=d3d:" + std::to_wstring(ddaTarget.adapter) + L" -filter_hw_device d3d ";
         swprintf_s(buf, L"-f lavfi -i ddagrab=output_idx=%d:framerate=%d:video_size=%dx%d:offset_x=%d:offset_y=%d:draw_mouse=%d",
-                   outIdx, fps, w, h, g.r.left - mon.left, g.r.top - mon.top, mouse);
+                   ddaTarget.output, fps, w, h, g.r.left - mon.left, g.r.top - mon.top, mouse);
         dda = buf;
     }
     swprintf_s(buf, L"-f gdigrab -framerate %d -offset_x %d -offset_y %d -video_size %dx%d -draw_mouse %d -i desktop", fps,
                g.r.left, g.r.top, w, h, mouse);
     gdi = buf;
-    std::wstring x264 = L" -c:v libx264 -preset " + c.preset + L" -crf " + std::to_wstring(c.crf);
-    std::wstring nvenc = L" -c:v h264_nvenc -preset p4 -tune ll -rc vbr -cq " + std::to_wstring(c.nvencCq) + L" -b:v 0";
+    std::wstring cqStr = std::to_wstring(c.nvencCq);
+    std::wstring mfQ = std::to_wstring(gpu_recorder::CqToMfQuality(c.nvencCq));
+    std::wstring x264 = L" -c:v libx264 -preset " + c.preset + L" -tune zerolatency -crf " + std::to_wstring(c.crf);
+    std::wstring nvenc = L" -c:v h264_nvenc -preset p1 -tune ll -rc vbr -cq " + cqStr + L" -b:v 0 -zerolatency 1";
+    std::wstring amf = L" -c:v h264_amf -quality speed -rc cqp -qp_i " + cqStr + L" -qp_p " + cqStr;
+    std::wstring qsv = L" -c:v h264_qsv -preset veryfast -global_quality " + cqStr;
+    std::wstring mf = L" -c:v h264_mf -rate_control quality -quality " + mfQ;
     std::wstring head = Q(g.ffmpeg) + L" -hide_banner -loglevel warning -y ";
     g.variants.clear();
     if (g.gif) {
         std::wstring enc = L" -c:v libx264rgb -preset ultrafast -qp 0 %OUT%";
-        if (!dda.empty()) g.variants.push_back(head + dda + L" -vf hwdownload,format=bgra" + enc);
+        if (!dda.empty()) g.variants.push_back(head + ddaHwInit + dda + L" -vf hwdownload,format=bgra" + enc);
         g.variants.push_back(head + gdi + enc);
         return;
     }
@@ -223,8 +241,21 @@ void BuildVariants(RECT mon, int outIdx) {
     audio.push_back({L"", L""});  // without audio: also the fallback when the device cannot be opened
     for (auto& a : audio) {
         if (!dda.empty()) {
-            g.variants.push_back(head + dda + a.first + nvenc + a.second + L" %OUT%");
-            g.variants.push_back(head + dda + a.first + L" -vf hwdownload,format=bgra,format=yuv420p" + x264 + a.second + L" %OUT%");
+            // Tier 1: True zero-copy VRAM (ddagrab -> GPU encoder: NVIDIA NVENC / AMD AMF / Intel QSV).
+            g.variants.push_back(head + ddaHwInit + dda + a.first + nvenc + a.second + L" %OUT%");
+            g.variants.push_back(head + ddaHwInit + dda + a.first + L" -vf scale_d3d11=format=nv12" + amf + a.second + L" %OUT%");
+            g.variants.push_back(head + L"-init_hw_device d3d11va=d3d:" + std::to_wstring(std::max(0, ddaTarget.adapter)) +
+                                 L" -init_hw_device qsv=qsv@d3d -filter_hw_device d3d " + dda + a.first +
+                                 L" -vf scale_d3d11=format=nv12,hwmap=derive_device=qsv:extra_hw_frames=16" + qsv + a.second + L" %OUT%");
+        }
+        // Tier 2: If DDA is blocked (Access Denied / cross-adapter), STILL encode on GPU instead of melting CPU!
+        g.variants.push_back(head + gdi + a.first + L" -vf format=nv12" + nvenc + a.second + L" %OUT%");
+        g.variants.push_back(head + gdi + a.first + L" -vf format=nv12" + amf + a.second + L" %OUT%");
+        g.variants.push_back(head + gdi + a.first + L" -vf format=nv12" + qsv + a.second + L" %OUT%");
+        g.variants.push_back(head + gdi + a.first + L" -vf format=nv12" + mf + a.second + L" %OUT%");
+        // Tier 3: Last-resort CPU software fallback (x264 ultrafast zerolatency).
+        if (!dda.empty()) {
+            g.variants.push_back(head + ddaHwInit + dda + a.first + L" -vf hwdownload,format=bgra,format=yuv420p" + x264 + a.second + L" %OUT%");
         }
         g.variants.push_back(head + gdi + a.first + L" -vf format=yuv420p" + x264 + a.second + L" %OUT%");
     }
@@ -481,8 +512,14 @@ LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         HBRUSH bg = CreateSolidBrush(RGB(28, 28, 32));
         FillRect(mdc, &c, bg);
         DeleteObject(bg);
-        HFONT f = CreateFontW(-(c.bottom * 45 / 100), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        HGDIOBJ of = SelectObject(mdc, f);
+        if (!g.panelFont || g.panelFontH != c.bottom) {
+            if (g.panelFont) DeleteObject(g.panelFont);
+            if (g.hintFont) DeleteObject(g.hintFont);
+            g.panelFontH = c.bottom;
+            g.panelFont = CreateFontW(-(c.bottom * 45 / 100), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+            g.hintFont = CreateFontW(-std::max(9L, c.bottom * 28 / 100), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        }
+        HGDIOBJ of = SelectObject(mdc, g.panelFont);
         SetBkMode(mdc, TRANSPARENT);
         auto buttons = PanelButtons();
         for (auto& b : buttons) {
@@ -492,22 +529,18 @@ LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                             b.first == PB_Audio && g.audioMode != wasapi_audio::Mode::None && !g.audioMuted ? RGB(42, 132, 74) :
                             b.first == PB_Audio && g.audioMuted ? RGB(156, 98, 28) :
                             b.first == PB_Stop ? RGB(200, 45, 45) : b.first == PB_Start ? RGB(46, 140, 70) : RGB(58, 58, 64);
-            HBRUSH br = CreateSolidBrush(fill);
-            FillRect(mdc, &r, br);
-            DeleteObject(br);
+            SetDCBrushColor(mdc, fill);
+            FillRect(mdc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
             SetTextColor(mdc, RGB(240, 240, 240));
             if (b.first == PB_Follow) {
                 RECT label = b.second, hint = b.second;
                 label.bottom = c.bottom * 62 / 100;
                 hint.top = label.bottom - 1;
                 DrawTextW(mdc, PanelLabel(b.first), -1, &label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                HFONT hintFont = CreateFontW(-std::max(9L, c.bottom * 28 / 100), 0, 0, 0, FW_NORMAL, 0, 0, 0,
-                                          DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-                HGDIOBJ oldSmall = SelectObject(mdc, hintFont);
+                HGDIOBJ oldSmall = SelectObject(mdc, g.hintFont);
                 const wchar_t* help = g.followHotkey ? L"Ctrl+Alt+F8" : Tr(L"Нажмите для переключения", L"Click to toggle");
                 DrawTextW(mdc, help, -1, &hint, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 SelectObject(mdc, oldSmall);
-                DeleteObject(hintFont);
             } else DrawTextW(mdc, PanelLabel(b.first), -1, &b.second, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         const wchar_t* status = g.state == RS_Waiting ? Tr(L"Ожидание", L"Waiting")
@@ -519,7 +552,6 @@ LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         RECT tr{0, 0, buttons.empty() ? c.right : buttons.front().second.left, c.bottom};
         DrawTextW(mdc, t.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         SelectObject(mdc, of);
-        DeleteObject(f);
         BitBlt(dc, 0, 0, c.right, c.bottom, mdc, 0, 0, SRCCOPY);
         SelectObject(mdc, ob);
         DeleteObject(bmp);
@@ -644,7 +676,7 @@ void CreateUi() {
     SetWindowDisplayAffinity(g.panel, WDA_EXCLUDEFROMCAPTURE);
     ShowWindow(g.panel, SW_SHOWNOACTIVATE);
     if (g.panel) {
-        SetTimer(g.panel, kTimerTick, 50, nullptr);
+        SetTimer(g.panel, kTimerTick, 100, nullptr);
         if (!g.gif) {
             SetTimer(g.panel, kTimerCursor, 16, nullptr);
             g.followHotkey = RegisterHotKey(g.panel, kFollowHotkey, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F8) != FALSE;
@@ -659,6 +691,9 @@ void DestroyUi() {
     }
     if (g.frame) DestroyWindow(g.frame);
     if (g.panel) DestroyWindow(g.panel);
+    if (g.panelFont) { DeleteObject(g.panelFont); g.panelFont = nullptr; }
+    if (g.hintFont) { DeleteObject(g.hintFont); g.hintFont = nullptr; }
+    g.panelFontH = 0;
     g.frame = g.panel = nullptr;
 }
 
@@ -667,8 +702,42 @@ void Redraw() {
     if (g.panel) InvalidateRect(g.panel, nullptr, FALSE);
 }
 
-// Starts ffmpeg on a new segment; false if no command line works.
+// Starts native zero-copy GPU recorder (preferred for MP4) or falls back to ffmpeg GPU/CPU cascade.
 bool StartSegment() {
+    const bool allowGpuNative = !g.gif && g.cfg.backend != L"ffmpeg" &&
+                                (g.cfg.audio.empty() || wasapi_audio::IsWasapiSetting(g.cfg.audio));
+    if (allowGpuNative && g.segs.empty()) {
+        std::wstring mp4 = g.base + L"gpu.mp4";
+        DeleteFileW(mp4.c_str());
+        gpu_recorder::Config gc{};
+        gc.region = g.r;
+        gc.monitor = g.monitor;
+        gc.fps = g.cfg.videoFps;
+        gc.quality = gpu_recorder::CqToMfQuality(g.cfg.nvencCq);
+        gc.drawCursor = g.cfg.cursor;
+        gc.adaptiveThrottle = true;
+        auto rec = std::make_shared<gpu_recorder::Recorder>();
+        if (rec->Start(mp4, gc)) {
+            g.gpuRec = rec;
+            g.gpuMp4Path = mp4;
+            g.usingGpuNative = true;
+            g.segs.push_back(mp4);
+            if (g.audioMode != wasapi_audio::Mode::None) {
+                std::wstring wav = g.base + L"a" + std::to_wstring(g.audioSegs.size()) + L".wav";
+                DeleteFileW(wav.c_str());
+                g.audioRec = std::make_shared<wasapi_audio::Recorder>();
+                if (g.audioRec->Start(wav, g.audioMode, g.audioMuted, 0)) g.audioSegs.push_back(wav);
+            }
+            g.state = RS_Recording;
+            g.segStart = GetTickCount();
+            g.segmentSampleStart = g.cursorSamples.size();
+            RecordCursorSample(true);
+            Redraw();
+            return true;
+        }
+        Log(L"recorder: native zero-copy GPU recorder unavailable, falling back to ffmpeg cascade");
+    }
+    if (g.ffmpeg.empty()) return false;
     std::wstring seg = g.base + std::to_wstring(g.segs.size()) + L".mkv";
     DeleteFileW(seg.c_str());
     for (; g.variant < g.variants.size(); ++g.variant)
@@ -690,11 +759,16 @@ bool StartSegment() {
     return true;
 }
 
-// Asks the current ffmpeg to finish its segment ('q' on stdin); it is waited for on stop.
+// Asks the current segment (native GPU or ffmpeg) to finish; waited for on stop.
 void EndSegment() {
     if (g.audioRec) {
         g.audioRec->Stop();
         g.audioRec.reset();
+    }
+    if (g.usingGpuNative) {
+        RecordCursorSample(true);
+        g.recordedMs += GetTickCount() - g.segStart;
+        return;
     }
     if (!g.cur.pi.hProcess) return;
     RecordCursorSample(true);
@@ -758,9 +832,9 @@ std::wstring WriteConcatList(const std::wstring& listPath, const std::vector<std
     return listPath;
 }
 
-// Joins the finished segments into `out` (video: stream copy + optional WASAPI WAV mux; GIF: palette passes). Runs on a worker thread.
+// Joins the finished segments into `out` (video: instant rename for native GPU MP4 without audio, or stream copy + WASAPI WAV mux; GIF: palette passes). Runs on a worker thread.
 bool Finalize(const std::wstring& ffmpeg, const std::vector<std::wstring>& segs, const std::vector<std::wstring>& audioSegs,
-              const std::wstring& out, bool gif, const RecCfg& cfg, const std::wstring& base) {
+              const std::wstring& out, bool gif, bool usingGpuNative, const RecCfg& cfg, const std::wstring& base) {
     std::vector<std::wstring> parts;
     for (auto& s : segs) {
         WIN32_FILE_ATTRIBUTE_DATA fa;
@@ -768,17 +842,23 @@ bool Finalize(const std::wstring& ffmpeg, const std::vector<std::wstring>& segs,
         else Log(L"recorder: dropping empty segment %s", s.c_str());
     }
     if (parts.empty()) return false;
+    std::vector<std::wstring> wavParts;
+    for (auto& a : audioSegs) {
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        if (GetFileAttributesExW(a.c_str(), GetFileExInfoStandard, &fa) && (fa.nFileSizeHigh || fa.nFileSizeLow > 64))
+            wavParts.push_back(a);
+    }
+    // Zero-FFmpeg instant path: native GPU MP4 with no audio to mux -> atomic move in <5ms!
+    if (!gif && usingGpuNative && parts.size() == 1 && wavParts.empty()) {
+        if (MoveFileExW(parts[0].c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED))
+            return GetFileAttributesW(out.c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+    if (ffmpeg.empty()) return false;
     std::wstring list = WriteConcatList(base + L"list.txt", parts);
     if (list.empty()) return false;
     std::wstring head = Q(ffmpeg) + L" -hide_banner -loglevel warning -y -f concat -safe 0 -i " + Q(list);
     bool ok = false;
     if (!gif) {
-        std::vector<std::wstring> wavParts;
-        for (auto& a : audioSegs) {
-            WIN32_FILE_ATTRIBUTE_DATA fa;
-            if (GetFileAttributesExW(a.c_str(), GetFileExInfoStandard, &fa) && (fa.nFileSizeHigh || fa.nFileSizeLow > 64))
-                wavParts.push_back(a);
-        }
         if (!wavParts.empty()) {
             std::wstring alist = WriteConcatList(base + L"wavlist.txt", wavParts);
             if (!alist.empty()) {
@@ -888,6 +968,7 @@ void RecorderStart(RECT r, bool gif) {
         return;
     }
     g.r = r;
+    g.monitor = mi.rcMonitor;
     g.gif = gif;
     g.followEnabled = !gif && g.cfg.followCursor;
     g.audioMode = gif ? wasapi_audio::Mode::None : wasapi_audio::ParseMode(g.cfg.audio);
@@ -895,7 +976,7 @@ void RecorderStart(RECT r, bool gif) {
     g.out = NewOutputPath(gif ? L"gif" : L"mp4");
     g.base = TempDir() + L"zipshot_rec_" + std::to_wstring(GetCurrentProcessId()) + L"_";
     DeleteFileW(LogPath().c_str());
-    BuildVariants(mi.rcMonitor, DdaOutputIndex(mi.rcMonitor));
+    BuildVariants(mi.rcMonitor, FindDdaTarget(mi.rcMonitor));
     if (!g.cfg.audio.empty() && !gif) Log(L"recorder: audio source %s (%s %dk)", g.cfg.audio.c_str(), g.cfg.audioCodec.c_str(), g.cfg.audioBitrate);
     g.active = true;
     g.state = RS_Waiting;
@@ -913,11 +994,31 @@ void RecorderHotkey() {
 void RecorderPauseResume() {
     if (!g.active) return;
     if (g.state == RS_Recording) {
-        EndSegment();
+        if (g.usingGpuNative && g.gpuRec) {
+            g.gpuRec->SetPaused(true);
+            EndSegment();
+        } else {
+            EndSegment();
+        }
         g.state = RS_Paused;
         Redraw();
     } else if (g.state == RS_Paused) {
-        if (!StartSegment()) FailStart();
+        if (g.usingGpuNative && g.gpuRec) {
+            g.gpuRec->SetPaused(false);
+            if (g.audioMode != wasapi_audio::Mode::None) {
+                std::wstring wav = g.base + L"a" + std::to_wstring(g.audioSegs.size()) + L".wav";
+                DeleteFileW(wav.c_str());
+                g.audioRec = std::make_shared<wasapi_audio::Recorder>();
+                if (g.audioRec->Start(wav, g.audioMode, g.audioMuted, 0)) g.audioSegs.push_back(wav);
+            }
+            g.state = RS_Recording;
+            g.segStart = GetTickCount();
+            g.segmentSampleStart = g.cursorSamples.size();
+            RecordCursorSample(true);
+            Redraw();
+        } else {
+            if (!StartSegment()) FailStart();
+        }
     } else if (g.state == RS_Waiting) {
         BeginStart();
     }
@@ -938,6 +1039,9 @@ void RecorderStop() {
     DestroyUi();
     std::vector<Proc> procs = g.closing;
     g.closing.clear();
+    auto gpuRec = std::move(g.gpuRec);
+    const bool usingGpuNative = g.usingGpuNative;
+    g.usingGpuNative = false;
     bool gif = g.gif, aborted = g.aborted;
     RecCfg cfg = g.cfg;
     std::vector<std::wstring> segs = g.segs;
@@ -950,12 +1054,14 @@ void RecorderStop() {
     const double duration = g.recordedMs / 1000.0;
     try {
     std::thread([=, cursorSamples = std::move(cursorSamples)] {
+        bool gpuOk = true;
+        if (gpuRec) gpuOk = gpuRec->Stop();
         for (const Proc& p : procs) {
             if (WaitForSingleObject(p.pi.hProcess, 15000) == WAIT_TIMEOUT) TerminateProcess(p.pi.hProcess, 1);
             CloseHandle(p.pi.hProcess);
             CloseHandle(p.pi.hThread);
         }
-        bool ok = !aborted && Finalize(ffmpeg, segs, audioSegs, out, gif, cfg, base);
+        bool ok = !aborted && (!usingGpuNative || gpuOk) && Finalize(ffmpeg, segs, audioSegs, out, gif, usingGpuNative, cfg, base);
         CursorCompletion cursor;
         if (ok && !gif) {
             try {

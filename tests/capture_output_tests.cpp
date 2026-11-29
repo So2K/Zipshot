@@ -63,6 +63,16 @@ bool Recorder::Muted() const { return false; }
 bool Recorder::Active() const { return false; }
 void Recorder::Stop() {}
 }
+namespace gpu_recorder {
+struct Recorder::Impl {};
+Recorder::Recorder() = default;
+Recorder::~Recorder() = default;
+bool Recorder::Start(const std::wstring&, const Config&) { return false; }
+void Recorder::SetPaused(bool) {}
+bool Recorder::Stop() { return false; }
+std::wstring Recorder::EncoderName() const { return L""; }
+int CqToMfQuality(int cq) { return 75 - cq / 2; }
+}
 
 static int failures = 0;
 static void Check(bool ok, const char* message) {

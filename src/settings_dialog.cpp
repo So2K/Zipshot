@@ -317,6 +317,11 @@ struct SettingsDlg {
             break;
 
         case ST_Recorder:
+            addChoice(L"record", L"Backend", L"auto", L"Движок записи (GPU)", L"Recording engine (GPU)",
+                      {Tr(L"Авто (Native Zero-Copy GPU -> FFmpeg)", L"Auto (Native Zero-Copy GPU -> FFmpeg)"),
+                       Tr(L"Нативный Zero-Copy GPU (VRAM)", L"Native Zero-Copy GPU (VRAM)"),
+                       Tr(L"FFmpeg (NVENC/AMF/QSV/x264)", L"FFmpeg (NVENC/AMF/QSV/x264)")},
+                      {L"auto", L"gpu_native", L"ffmpeg"});
             addChoice(L"record", L"AudioSource", L"", L"Источник звука", L"Audio source",
                       {Tr(L"Без звука", L"None"), Tr(L"Звук системы (ПК)", L"System audio (PC)"),
                        Tr(L"Микрофон", L"Microphone"), Tr(L"Система + Микрофон", L"System + Microphone")},
