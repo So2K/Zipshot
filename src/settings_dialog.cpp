@@ -261,13 +261,23 @@ struct SettingsDlg {
             addChoice(nullptr, nullptr, IsEnglish() ? L"en" : L"ru", L"Язык интерфейса", L"Interface language",
                       {L"Русский", L"English"}, {L"ru", L"en"}, 201);
             addCheck(nullptr, nullptr, AutostartEnabled(), L"Запускать Zipshot при входе в Windows", L"Run Zipshot at Windows startup", 202);
+            addCheck(nullptr, nullptr, ElevatedAutostartEnabled(), L"Всегда запускать от администратора (без UAC, поверх админ-программ)",
+                     L"Always run as Administrator at login (no UAC, works over admin apps)", 208);
+            addCheck(L"main", L"HighPriority", true, L"Высокий приоритет процесса (High Priority)", L"High process priority (High Priority)", 206);
+            addCheck(L"main", L"LowLevelHotkeys", true, L"Перехват хоткеев поверх игр и программ (WH_KEYBOARD_LL)",
+                     L"Low-level hotkey hook over games & apps (WH_KEYBOARD_LL)", 207);
             addCheck(L"main", L"AutoUpdate", true, L"Автоматически проверять обновления при запуске", L"Check for updates automatically on startup");
             addChoice(L"main", L"Renderer", L"auto", L"Рендерер оверлея / редактора", L"Overlay / editor renderer",
                       {Tr(L"Авто (GPU → CPU при нагрузке)", L"Auto (GPU → CPU under load)"), L"GPU (Direct2D)", L"CPU (WARP)"},
                       {L"auto", L"gpu", L"cpu"});
             y += S(6);
+            if (!IsProcessElevated()) {
+                addBtnRow({
+                    {209, Tr(L"Перезапустить от имени администратора", L"Restart as Administrator"), 310, true},
+                });
+            }
             addBtnRow({
-                {203, Tr(L"Проверить обновления", L"Check for updates"), 185, true},
+                {203, Tr(L"Проверить обновления", L"Check for updates"), 185, IsProcessElevated()},
                 {204, Tr(L"Импорт настроек ShareX...", L"Import ShareX settings..."), 205, false},
             });
             break;
@@ -685,7 +695,17 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 c.checked = !c.checked;
                 if (c.id == 202) SetAutostart(c.checked);
                 else if (c.id == 205) SetSoundEnabled(c.checked);
-                else if (c.sec && c.key) {
+                else if (c.id == 206) {
+                    d->WriteIni(L"main", L"HighPriority", c.checked ? L"1" : L"0");
+                    ApplyProcessPriority();
+                } else if (c.id == 207) {
+                    d->WriteIni(L"main", L"LowLevelHotkeys", c.checked ? L"1" : L"0");
+                    ReloadHotkeys();
+                } else if (c.id == 208) {
+                    if (!SetElevatedAutostart(c.checked)) c.checked = !c.checked;
+                    d->BuildTab();
+                    return 0;
+                } else if (c.sec && c.key) {
                     d->WriteIni(c.sec, c.key, c.checked ? L"1" : L"0");
                     d->ApplyLive();
                 }
@@ -718,6 +738,7 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (c.kind == CK_Button) {
                 if (c.id == 203) { RunCommand(C_CheckUpdate); InvalidateRect(h, nullptr, FALSE); }
                 else if (c.id == 204) { RunCommand(C_ImportShareX); d->BuildTab(); }
+                else if (c.id == 209) { RunCommand(C_RestartAdmin); }
                 else if (c.id == 210) {
                     std::wstring dir = SaveDirRoot();
                     if (BrowseFolder(h, dir)) {

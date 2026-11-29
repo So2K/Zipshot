@@ -45,6 +45,9 @@ const Job kJobs[] = {
 
 struct Bound { int cmd; UINT mods, vk; bool ok; const Job* job; };
 std::vector<Bound> g_bound;  // RegisterHotKey id = index + 1
+HHOOK g_llHook = nullptr;
+DWORD g_lastHkTick = 0;
+int g_lastHkCmd = 0;
 
 UINT g_taskbarCreated;
 constexpr UINT_PTR kTrayClickTimer = 7;
@@ -58,6 +61,65 @@ std::wstring g_lastPath;
 bool g_testMode = false;
 std::atomic_uint g_stillJobs{0};
 uint64_t g_clipboardCaptureEpoch = 0;  // UI-thread capture ordering, not a global clipboard monitor.
+
+LRESULT CALLBACK LowLevelKeyProc(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) && !g_quitAfterSave && g_main) {
+        const auto* kb = (const KBDLLHOOKSTRUCT*)lp;
+        if (kb && !(kb->flags & LLKHF_INJECTED)) {
+            // Don't swallow keys while the user is typing/rebinding inside a Zipshot window (e.g. Settings dialog).
+            DWORD fgPid = 0;
+            HWND fg = GetForegroundWindow();
+            if (fg) GetWindowThreadProcessId(fg, &fgPid);
+            if (fgPid != GetCurrentProcessId()) {
+                UINT mods = 0;
+                if (GetAsyncKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+                if (GetAsyncKeyState(VK_MENU) & 0x8000) mods |= MOD_ALT;
+                if (GetAsyncKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
+                if ((GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
+                for (size_t i = 0; i < g_bound.size(); ++i) {
+                    if (g_bound[i].vk == kb->vkCode && g_bound[i].mods == mods) {
+                        PostMessageW(g_main, WM_HOTKEY, (WPARAM)(i + 1), 0);
+                        return 1;  // Swallow key so games/admin apps don't intercept or eat it
+                    }
+                }
+            }
+        }
+    }
+    return CallNextHookEx(g_llHook, code, wp, lp);
+}
+
+void UpdateLowLevelHook() {
+    bool want = !g_testMode && GetSettingBool(L"LowLevelHotkeys", true) && !g_bound.empty();
+    if (want && !g_llHook) {
+        g_llHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyProc, g_inst, 0);
+    } else if (!want && g_llHook) {
+        UnhookWindowsHookEx(g_llHook);
+        g_llHook = nullptr;
+    }
+}
+
+bool RunHiddenExitCode(const std::wstring& cmdline, DWORD& outCode) {
+    std::wstring cmd = cmdline;
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+        return false;
+    WaitForSingleObject(pi.hProcess, 8000);
+    outCode = 1;
+    GetExitCodeProcess(pi.hProcess, &outCode);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return true;
+}
+
+void RestartAsAdmin() {
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    HINSTANCE res = ShellExecuteW(nullptr, L"runas", exe, L"--takeover", nullptr, SW_SHOWNORMAL);
+    if ((INT_PTR)res <= 32) {
+        Log(L"RestartAsAdmin: UAC declined or failed (%Id)", (INT_PTR)res);
+    }
+}
 
 // Tray menu ids that are not shared commands.
 constexpr int kTrayPause = 900, kTrayAbort = 901, kAudioNone = 2000, kAudioWasapiSys = 2001, kAudioWasapiMic = 2002,
@@ -274,6 +336,12 @@ void RegisterHotkeys() {
             g_failedHotkeys += HotkeyDisplayText(b.mods, b.vk);
         }
     }
+    UpdateLowLevelHook();
+    // If WH_KEYBOARD_LL is active, hotkeys still work even when RegisterHotKey was taken by another app.
+    if (g_llHook) {
+        for (Bound& b : g_bound) b.ok = true;
+        g_failedHotkeys.clear();
+    }
 }
 
 std::wstring HotkeyFor(int cmd) {
@@ -354,6 +422,9 @@ void Run(int cmd) {
     case C_OpenHotkeys:
         OpenSettingsDialog(ST_Hotkeys);
         break;
+    case C_RestartAdmin:
+        RestartAsAdmin();
+        break;
     case C_Rehook:
         RegisterHotkeys();
         if (g_failedHotkeys.empty()) Balloon(Tr(L"Все хоткеи активны", L"All hotkeys are active"), NIIF_INFO);
@@ -433,6 +504,13 @@ void ShowMenu() {
                 Tr(L"Звуки", L"Sounds"));
     AppendMenuW(m, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), C_ToggleAutostart,
                 Tr(L"Запускать при входе в Windows", L"Run at Windows startup"));
+    if (IsProcessElevated()) {
+        AppendMenuW(m, MF_STRING | MF_CHECKED | MF_GRAYED, 0,
+                    Tr(L"Режим администратора (макс. приоритет)", L"Administrator mode (max priority)"));
+    } else {
+        AppendMenuW(m, MF_STRING, C_RestartAdmin,
+                    Tr(L"Перезапустить от имени администратора", L"Restart as Administrator"));
+    }
     if (updater::HasUpdate() && !updater::Downloading()) {
         std::wstring upd = std::wstring(Tr(L"Обновить до ", L"Update to ")) + updater::AvailableVersion();
         AppendMenuW(m, MF_STRING, C_InstallUpdate, upd.c_str());
@@ -510,7 +588,14 @@ LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_HOTKEY:
         if (g_quitAfterSave) return 0;
-        if (w >= 1 && w <= g_bound.size()) Run(g_bound[w - 1].cmd);
+        if (w >= 1 && w <= g_bound.size()) {
+            int cmd = g_bound[w - 1].cmd;
+            DWORD now = GetTickCount();
+            if (cmd == g_lastHkCmd && now - g_lastHkTick < 150) return 0;
+            g_lastHkCmd = cmd;
+            g_lastHkTick = now;
+            Run(cmd);
+        }
         return 0;
     case WM_TRAY:
         if (g_quitAfterSave) return 0;
@@ -578,6 +663,7 @@ LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return TRUE;
     }
     case WM_DESTROY:
+        if (g_llHook) { UnhookWindowsHookEx(g_llHook); g_llHook = nullptr; }
         if (RecorderActive()) RecorderStop();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         PostQuitMessage(0);
@@ -741,8 +827,60 @@ std::vector<HotkeyInfo> HotkeyStatus() {
 }
 
 void ReloadHotkeys() {
+    ApplyProcessPriority();
     RegisterHotkeys();
     MainWindowRefresh();
+}
+
+bool IsProcessElevated() {
+    static int cached = -1;
+    if (cached >= 0) return cached != 0;
+    HANDLE tok = nullptr;
+    bool elevated = false;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        TOKEN_ELEVATION te{};
+        DWORD cb = sizeof(te);
+        if (GetTokenInformation(tok, TokenElevation, &te, sizeof(te), &cb))
+            elevated = te.TokenIsElevated != 0;
+        CloseHandle(tok);
+    }
+    cached = elevated ? 1 : 0;
+    return elevated;
+}
+
+void ApplyProcessPriority() {
+    bool high = GetSettingBool(L"HighPriority", true);
+    SetPriorityClass(GetCurrentProcess(), high ? HIGH_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
+}
+
+bool ElevatedAutostartEnabled() {
+    DWORD code = 1;
+    return RunHiddenExitCode(L"schtasks.exe /Query /TN \"ZipshotElevated\"", code) && code == 0;
+}
+
+bool SetElevatedAutostart(bool on) {
+    if (!IsProcessElevated()) {
+        wchar_t exe[MAX_PATH];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        const wchar_t* flag = on ? L"--enable-elevated-autostart" : L"--disable-elevated-autostart";
+        HINSTANCE r = ShellExecuteW(nullptr, L"runas", exe, flag, nullptr, SW_SHOWNORMAL);
+        return (INT_PTR)r > 32;
+    }
+    DWORD code = 1;
+    if (on) {
+        wchar_t exe[MAX_PATH];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring cmd = L"schtasks.exe /Create /TN \"ZipshotElevated\" /SC ONLOGON /RL HIGHEST /F /TR \"\\\"" +
+                           std::wstring(exe) + L"\\\"\"";
+        if (RunHiddenExitCode(cmd, code) && code == 0) {
+            SetAutostart(false);  // Avoid launching a second non-elevated instance at login
+            return true;
+        }
+        return false;
+    } else {
+        RunHiddenExitCode(L"schtasks.exe /Delete /TN \"ZipshotElevated\" /F", code);
+        return true;
+    }
 }
 
 void RunOnMain(std::function<void()> fn) {
@@ -800,17 +938,69 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         }
         arg1 = argc > 3 ? argv[3] : L"";
     }
-    if (!test) updater::CleanupOldExe();
+    if (!test) {
+        if (arg1 == L"--enable-elevated-autostart" || arg1 == L"--disable-elevated-autostart") {
+            bool on = (arg1 == L"--enable-elevated-autostart");
+            SetElevatedAutostart(on);
+            // If we're now elevated and enabled it, also take over from any non-elevated instance.
+            if (!on) {
+                LocalFree(argv);
+                return 0;
+            }
+            arg1 = L"--takeover";
+        }
+        updater::CleanupOldExe();
+    }
 
     HANDLE mutex = nullptr;
     if (!test) {
         mutex = CreateMutexW(nullptr, TRUE, L"Local\\ZipshotSingleton");
         if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            HWND other = FindWindowW(kMainClass, nullptr);
+            // If an elevated Zipshot is launched (or --takeover requested), cleanly hand off from the old instance
+            // instead of silently exiting and leaving the non-admin Zipshot running!
+            bool shouldTakeover = (arg1 == L"--takeover") || (IsProcessElevated() && arg1.empty());
+            if (shouldTakeover && other) {
+                DWORD otherPid = 0;
+                GetWindowThreadProcessId(other, &otherPid);
+                bool otherElevated = false;
+                if (otherPid) {
+                    if (HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, otherPid)) {
+                        HANDLE tok = nullptr;
+                        if (OpenProcessToken(hp, TOKEN_QUERY, &tok)) {
+                            TOKEN_ELEVATION te{};
+                            DWORD cb = sizeof(te);
+                            if (GetTokenInformation(tok, TokenElevation, &te, sizeof(te), &cb))
+                                otherElevated = te.TokenIsElevated != 0;
+                            CloseHandle(tok);
+                        }
+                        CloseHandle(hp);
+                    }
+                }
+                if (arg1 == L"--takeover" || !otherElevated) {
+                    std::wstring quitMsg = L"--quit";
+                    COPYDATASTRUCT cd{0, (DWORD)(quitMsg.size() * sizeof(wchar_t)), quitMsg.data()};
+                    DWORD_PTR res = 0;
+                    SendMessageTimeoutW(other, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &res);
+                    if (otherPid) {
+                        if (HANDLE hp = OpenProcess(SYNCHRONIZE, FALSE, otherPid)) {
+                            WaitForSingleObject(hp, 4000);
+                            CloseHandle(hp);
+                        }
+                    }
+                    if (mutex) CloseHandle(mutex);
+                    mutex = CreateMutexW(nullptr, TRUE, L"Local\\ZipshotSingleton");
+                    if (GetLastError() != ERROR_ALREADY_EXISTS) {
+                        arg1.clear();
+                        goto acquired_singleton;
+                    }
+                }
+            }
             // Forward the command to the running instance.
-            if (HWND other = FindWindowW(kMainClass, nullptr)) {
+            if (other) {
                 std::wstring msg = arg1;
                 if (arg1 == L"--edit" && argc > 2) msg += L" " + std::wstring(argv[2]);
-                if (!msg.empty()) {
+                if (!msg.empty() && msg != L"--takeover") {
                     COPYDATASTRUCT cd{0, (DWORD)(msg.size() * sizeof(wchar_t)), msg.data()};
                     AllowSetForegroundWindow(ASFW_ANY);
                     DWORD_PTR result = 0;
@@ -828,6 +1018,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
             return 0;
         }
     }
+acquired_singleton:
 
     OleInitialize(nullptr);  // STA + OLE drag and drop (toast, main window)
     // First start after ShareX: take over its settings once.
@@ -838,6 +1029,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         if (imported) SetSettingBool(L"ShareXImported", true);
     }
     LoadSettings();
+    if (!test) ApplyProcessPriority();
     g_icon = LoadAppIcon(GetSystemMetrics(SM_CXSMICON));
     if (!g_icon) g_icon = MakeIcon(GetSystemMetrics(SM_CXSMICON));
 
@@ -858,6 +1050,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
 
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     ChangeWindowMessageFilterEx(g_main, g_taskbarCreated, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(g_main, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
     AddTray();
     RegisterHotkeys();
     if (!g_failedHotkeys.empty()) Balloon(BusyHotkeysText());
