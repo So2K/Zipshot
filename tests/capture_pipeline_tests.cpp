@@ -6,6 +6,7 @@
 #include "../src/capture_ext.h"
 #include "../src/encoded_png.h"
 #include "../src/settings_dialog.h"
+#include "../src/gpu_recorder.h"
 #include <ole2.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -97,6 +98,16 @@ bool SettingsDialogTryCaptureKey(unsigned, unsigned) { return false; }
 void SettingsDialogRefresh() {}
 void ReleaseCaptureStaging() {}
 void ShutdownCaptureDda() {}
+namespace gpu_recorder {
+struct Recorder::Impl {};
+Recorder::Recorder() = default;
+Recorder::~Recorder() = default;
+bool Recorder::Start(const std::wstring&, const Config&) { return false; }
+void Recorder::SetPaused(bool) {}
+bool Recorder::Stop() { return false; }
+std::wstring Recorder::EncoderName() const { return L""; }
+int CqToMfQuality(int cq) { return 75 - cq / 2; }
+}  // namespace gpu_recorder
 namespace updater {
 void CleanupOldExe() { Forbidden(); }
 void Check(bool) { Forbidden(); }

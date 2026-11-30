@@ -9,12 +9,17 @@
 #include <mfreadwrite.h>
 #include <mferror.h>
 #include <codecapi.h>
+#include <dwmapi.h>
+#include <mmsystem.h>
 #include <strmif.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <future>
+#include <mutex>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -29,7 +34,38 @@ int CqToMfQuality(int cq) {
 
 namespace {
 
-constexpr int kRingSize = 4;
+constexpr int kRingSize = 8;
+
+struct TimerPeriodGuard {
+    bool active = false;
+    TimerPeriodGuard() { active = (timeBeginPeriod(1) == TIMERR_NOERROR); }
+    ~TimerPeriodGuard() { if (active) timeEndPeriod(1); }
+};
+
+void WaitUntilQpc(HANDLE timer, LONGLONG freq, LONGLONG targetQpc, const std::atomic<bool>& stopReq) {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    LONGLONG remTicks = targetQpc - now.QuadPart;
+    if (remTicks <= 0) return;
+
+    // Sleep via high-resolution waitable timer until 0.6 ms before target, then spin-wait for <50 us precision.
+    LONGLONG remHns = (remTicks * 10'000'000LL) / freq;
+    if (timer && remHns > 8'000LL) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -(remHns - 6'000LL);
+        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer, 25);
+        }
+    } else if (remHns > 20'000LL) {
+        Sleep((DWORD)((remHns - 10'000LL) / 10'000LL));
+    }
+
+    while (!stopReq.load(std::memory_order_relaxed)) {
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart >= targetQpc) break;
+        YieldProcessor();
+    }
+}
 
 bool RectsIntersect(const RECT& a, const RECT& b) {
     return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
@@ -70,16 +106,16 @@ bool IsHardwareEncoderTransform(IMFTransform* mft, std::wstring& outName) {
 
 void ComputeSmartBitrate(int outW, int outH, int fps, int quality, UINT32& outMean, UINT32& outMax) {
     // Sub-linear pixel-rate curve tuned for crisp, lightweight H.264 High+CABAC screen/game clips:
-    // 1080p30 @ default CQ 23 -> ~3.5 Mbps avg / 6.0 Mbps peak (~25 MB/min max, ~8-15 MB/min desktop).
-    // 1080p60 @ default CQ 23 -> ~5.5 Mbps avg / 9.5 Mbps peak.
+    // 1080p30 @ default CQ 23 -> ~4.5 Mbps avg / 8.0 Mbps peak (~10-20 MB/min desktop, razor-sharp edges).
+    // 1080p60 @ default CQ 23 -> ~7.2 Mbps avg / 12.5 Mbps peak.
     const double pxPerSec = (double)outW * (double)outH * (double)std::max(1, fps);
     const double refPxPerSec = 1920.0 * 1080.0 * 30.0;
     const double scale = std::pow(std::max(0.05, pxPerSec / refPxPerSec), 0.72);
     // quality is 35..98 (default cq=23 -> quality=55 -> qMul=1.0).
     const double qMul = std::clamp(0.55 + (double)(quality - 35) * 0.0225, 0.55, 1.85);
-    const double mean = 3'500'000.0 * scale * qMul;
-    outMean = (UINT32)std::clamp(mean, 800'000.0, 12'000'000.0);
-    outMax = (UINT32)std::clamp(mean * 1.75, 1'500'000.0, 18'000'000.0);
+    const double mean = 4'500'000.0 * scale * qMul;
+    outMean = (UINT32)std::clamp(mean, 1'000'000.0, 14'000'000.0);
+    outMax = (UINT32)std::clamp(mean * 1.75, 2'000'000.0, 22'000'000.0);
 }
 
 void ConfigureCodecApi(ICodecAPI* api, UINT32 meanBitrate, UINT32 maxBitrate, int quality, int fps) {
@@ -122,7 +158,7 @@ void ConfigureCodecApi(ICodecAPI* api, UINT32 meanBitrate, UINT32 maxBitrate, in
     api->SetValue(&CODECAPI_AVEncCommonQuality, &v);
 
     v.vt = VT_UI4;
-    v.ulVal = 45;  // Balanced speed & compression efficiency
+    v.ulVal = 65;  // Higher quality NVENC motion estimation with zero CPU overhead
     api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
 
     v.vt = VT_UI4;
@@ -213,12 +249,100 @@ struct Recorder::Impl {
     bool cursorVisible = false;
     bool cursorHasShape = false;
 
+    // GDI capture fallback when DXGI Desktop Duplication returns E_ACCESSDENIED (still hardware NVENC encoded!)
+    bool useGdi = false;
+    HDC gdiScreen = nullptr;
+    HDC gdiMem = nullptr;
+    HBITMAP gdiBmp = nullptr;
+    HGDIOBJ gdiOld = nullptr;
+    void* gdiBits = nullptr;
+    std::vector<uint32_t> synthBuf;
+
+    void RenderSyntheticFrame(double elapsedSec) {
+        if (!cropBgra || cropW <= 0 || cropH <= 0) return;
+        const size_t total = (size_t)cropW * cropH;
+        if (synthBuf.size() != total) synthBuf.resize(total);
+        const double speedPxPerSec = 360.0;
+        const int barW = 44;
+        const int travelW = std::max(1, cropW - barW - 40);
+        double phase = std::fmod(std::max(0.0, elapsedSec) * speedPxPerSec, 2.0 * travelW);
+        double bx = (phase <= travelW) ? (20.0 + phase) : (20.0 + 2.0 * travelW - phase);
+        int ix = (int)std::lround(bx);
+        uint32_t* px = synthBuf.data();
+        for (int py = 0; py < cropH; ++py) {
+            uint32_t* row = px + (size_t)py * cropW;
+            bool rowGrid = (py % 40 == 0);
+            for (int px_i = 0; px_i < cropW; ++px_i) {
+                row[px_i] = (rowGrid || (px_i % 40 == 0)) ? 0xFF282C34u : 0xFF14161Au;
+            }
+        }
+        int y0 = cropH / 5, y1 = cropH - cropH / 5;
+        for (int py = y0; py < y1; ++py) {
+            uint32_t* row = px + (size_t)py * cropW;
+            for (int dx = 0; dx < barW; ++dx) {
+                int cx = ix + dx;
+                if (cx >= 0 && cx < cropW) {
+                    row[cx] = (dx >= 4 && dx < barW - 4) ? 0xFFFFFFFFu : 0xFF00FF80u;
+                }
+            }
+        }
+        ctx->UpdateSubresource(cropBgra.Get(), 0, nullptr, px, (UINT)(cropW * 4), 0);
+    }
+
     // Media Foundation
     bool mfStarted = false;
     UINT resetToken = 0;
     ComPtr<IMFDXGIDeviceManager> dxgiMgr;
     ComPtr<IMFSinkWriter> writer;
     DWORD streamIdx = 0;
+
+    bool InitGdiFallback() {
+        gdiScreen = GetDC(nullptr);
+        if (!gdiScreen) return false;
+        gdiBmp = CreateDib(cropW, cropH, &gdiBits);
+        if (!gdiBmp || !gdiBits) {
+            ReleaseDC(nullptr, gdiScreen);
+            gdiScreen = nullptr;
+            return false;
+        }
+        gdiMem = CreateCompatibleDC(gdiScreen);
+        if (!gdiMem) {
+            DeleteObject(gdiBmp);
+            gdiBmp = nullptr;
+            ReleaseDC(nullptr, gdiScreen);
+            gdiScreen = nullptr;
+            return false;
+        }
+        gdiOld = SelectObject(gdiMem, gdiBmp);
+        useGdi = true;
+        return true;
+    }
+
+    bool GrabGdiToCropBgra() {
+        if (!gdiScreen || !gdiMem || !gdiBits || !cropBgra) return false;
+        if (!BitBlt(gdiMem, 0, 0, cropW, cropH, gdiScreen, cfg.region.left, cfg.region.top, SRCCOPY)) return true;
+        if (cfg.drawCursor) {
+            CURSORINFO ci{sizeof(ci)};
+            if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor) {
+                ICONINFO ii{};
+                int hx = 0, hy = 0;
+                if (GetIconInfo(ci.hCursor, &ii)) {
+                    hx = (int)ii.xHotspot;
+                    hy = (int)ii.yHotspot;
+                    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+                    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+                }
+                int cx = ci.ptScreenPos.x - cfg.region.left - hx;
+                int cy = ci.ptScreenPos.y - cfg.region.top - hy;
+                if (cx > -128 && cy > -128 && cx < cropW + 128 && cy < cropH + 128) {
+                    DrawIconEx(gdiMem, cx, cy, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+                }
+            }
+        }
+        GdiFlush();
+        ctx->UpdateSubresource(cropBgra.Get(), 0, nullptr, gdiBits, (UINT)(cropW * 4), 0);
+        return true;
+    }
 
     bool InitD3DAndDup() {
         ComPtr<IDXGIFactory1> fac;
@@ -263,10 +387,12 @@ struct Recorder::Impl {
         ComPtr<IDXGIDevice> dxgiDev;
         if (SUCCEEDED(dev.As(&dxgiDev))) dxgiDev->SetGPUThreadPriority(7);
 
-        hr = foundOutput->DuplicateOutput(dev.Get(), &dup);
-        if (FAILED(hr) || !dup) {
-            Log(L"gpu_recorder: DuplicateOutput failed hr=0x%08X", (unsigned)hr);
-            return false;
+        if (!cfg.syntheticMotion) {
+            hr = foundOutput->DuplicateOutput(dev.Get(), &dup);
+            if (FAILED(hr) || !dup) {
+                Log(L"gpu_recorder: DuplicateOutput failed hr=0x%08X, using GDI -> GPU NVENC path", (unsigned)hr);
+                if (!InitGdiFallback()) return false;
+            }
         }
         return InitVideoProcessor();
     }
@@ -420,8 +546,8 @@ struct Recorder::Impl {
         }
 
         if (FAILED(writer->BeginWriting())) return false;
-        Log(L"gpu_recorder: zero-copy CFR VRAM pipeline active (%dx%d -> %dx%d @ %dfps, %.1f/%.1f Mbps, encoder='%s')",
-            cropW, cropH, outW, outH, cfg.fps, meanBitrate / 1e6, maxBitrate / 1e6, encoderName.c_str());
+        Log(L"gpu_recorder: %s CFR VRAM pipeline active (%dx%d -> %dx%d @ %dfps, %.1f/%.1f Mbps, encoder='%s')",
+            useGdi ? L"gdi->gpu" : L"zero-copy", cropW, cropH, outW, outH, cfg.fps, meanBitrate / 1e6, maxBitrate / 1e6, encoderName.c_str());
         return true;
     }
 
@@ -487,7 +613,7 @@ struct Recorder::Impl {
         streams[0].Enable = TRUE;
         streams[0].pInputSurface = bgraInView.Get();
 
-        if (cfg.drawCursor && cursorVisible && cursorHasShape && cursorInView) {
+        if (!useGdi && cfg.drawCursor && cursorVisible && cursorHasShape && cursorInView) {
             int cx = cursorPos.x - cropX;
             int cy = cursorPos.y - cropY;
             RECT cDst{cx, cy, cx + cursorW, cy + cursorH};
@@ -514,6 +640,11 @@ struct Recorder::Impl {
 
     // Guarantees `cropBgra` holds valid desktop pixels at t=0 even when the desktop is 100% static!
     bool SeedInitialFrame() {
+        if (cfg.syntheticMotion) {
+            RenderSyntheticFrame(0.0);
+            return true;
+        }
+        if (useGdi) return GrabGdiToCropBgra();
         DXGI_OUTDUPL_FRAME_INFO fi{};
         ComPtr<IDXGIResource> res;
         if (dup && SUCCEEDED(dup->AcquireNextFrame(24, &fi, &res))) {
@@ -586,6 +717,22 @@ struct Recorder::Impl {
         foundOutput.Reset();
         ctx.Reset();
         dev.Reset();
+        if (gdiMem) {
+            if (gdiOld) SelectObject(gdiMem, gdiOld);
+            DeleteDC(gdiMem);
+            gdiMem = nullptr;
+            gdiOld = nullptr;
+        }
+        if (gdiBmp) {
+            DeleteObject(gdiBmp);
+            gdiBmp = nullptr;
+            gdiBits = nullptr;
+        }
+        if (gdiScreen) {
+            ReleaseDC(nullptr, gdiScreen);
+            gdiScreen = nullptr;
+        }
+        useGdi = false;
         if (mfStarted) {
             MFShutdown();
             mfStarted = false;
@@ -647,26 +794,69 @@ bool Recorder::Start(const std::wstring& outMp4Path, const Config& cfg) {
             }
             active_.store(true, std::memory_order_relaxed);
             ready.set_value(true);
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            TimerPeriodGuard timerPeriod;
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+            HANDLE hiResTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            if (!hiResTimer) hiResTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+
+            // Dedicated encode/mux thread decouples NVENC + MP4 disk flushes from capture pacing!
+            struct QueuedFrame {
+                int slot = 0;
+                LONGLONG ptsHns = 0;
+                LONGLONG durHns = 0;
+                bool discontinuity = false;
+            };
+            std::mutex qMu;
+            std::condition_variable qCv;
+            std::deque<QueuedFrame> queue;
+            bool slotBusy[kRingSize]{};
+            bool encodeDone = false;
+            std::atomic<int> encodedFrames{0};
+
+            std::thread encodeThread([&]() {
+                const HRESULT ecom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                for (;;) {
+                    QueuedFrame qf{};
+                    {
+                        std::unique_lock<std::mutex> lk(qMu);
+                        qCv.wait(lk, [&]() { return !queue.empty() || encodeDone; });
+                        if (queue.empty() && encodeDone) break;
+                        qf = queue.front();
+                        queue.pop_front();
+                    }
+                    bool ok = impl_->SubmitSlot(qf.slot, qf.ptsHns, qf.durHns, qf.discontinuity);
+                    {
+                        std::lock_guard<std::mutex> lk(qMu);
+                        slotBusy[qf.slot] = false;
+                    }
+                    qCv.notify_all();
+                    if (!ok) {
+                        failed_.store(true);
+                        break;
+                    }
+                    encodedFrames.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (SUCCEEDED(ecom)) CoUninitialize();
+            });
 
             LARGE_INTEGER freq{}, qpcStart{};
             QueryPerformanceFrequency(&freq);
-            QueryPerformanceCounter(&qpcStart);
-
-            auto toHns = [&](LARGE_INTEGER now) -> LONGLONG {
-                return (LONGLONG)(((now.QuadPart - qpcStart.QuadPart) * 10'000'000LL) / freq.QuadPart);
-            };
+            if (!impl_->cfg.syntheticMotion && !impl_->useGdi) {
+                // Phase-lock capture grid +1.5 ms after DWM VSync so every pacing tick lands right after a fresh frame.
+                DwmFlush();
+                QueryPerformanceCounter(&qpcStart);
+                qpcStart.QuadPart += (freq.QuadPart * 15) / 10'000;
+            } else {
+                QueryPerformanceCounter(&qpcStart);
+            }
 
             const int targetFps = std::clamp(impl_->cfg.fps, 1, 120);
-            const LONGLONG frameStepHns = 10'000'000LL / targetFps;
             int64_t frameIndex = 0;
-            int slot = 0;
-            bool hasFirstFrame = true;  // Seeded by SeedInitialFrame()!
-            bool dirty = true;
-            int lastEncodedSlot = 0;
-            int encodedFrames = 0;
-            LONGLONG pausedTotalHns = 0;
-            LONGLONG pauseBeganHns = 0;
+            int nextSlot = 0;
+            LONGLONG pausedTotalTicks = 0;
+            LONGLONG pauseBeganTicks = 0;
             bool wasPaused = false;
             bool nextDiscontinuity = false;
 
@@ -676,57 +866,33 @@ bool Recorder::Start(const std::wstring& outMp4Path, const Config& cfg) {
             std::vector<uint8_t> shapeBuf;
             std::vector<uint32_t> cursorBgra;
 
-            auto activeHns = [&]() -> LONGLONG {
-                LARGE_INTEGER n{};
-                QueryPerformanceCounter(&n);
-                return std::max<LONGLONG>(0, toHns(n) - pausedTotalHns);
-            };
-
-            while (!stopReq_.load(std::memory_order_relaxed)) {
-                LARGE_INTEGER now{};
-                QueryPerformanceCounter(&now);
-                LONGLONG rawHns = toHns(now);
-
-                const bool isPaused = paused_.load(std::memory_order_relaxed);
-                if (isPaused) {
-                    if (!wasPaused) {
-                        wasPaused = true;
-                        pauseBeganHns = rawHns;
+            auto drainDda = [&]() -> bool {
+                // Drain all queued DXGI frames right at the pacing boundary so cropBgra holds the freshest frame!
+                // If no frame is immediately pending on try 0, grant DWM a 2ms micro-grace to catch a slightly jittered VSync.
+                bool gotAny = false;
+                for (int tries = 0; tries < 8; ++tries) {
+                    DXGI_OUTDUPL_FRAME_INFO fi{};
+                    ComPtr<IDXGIResource> res;
+                    UINT timeoutMs = (tries == 0 && !gotAny) ? 0 : 0;
+                    HRESULT hr = impl_->dup ? impl_->dup->AcquireNextFrame(timeoutMs, &fi, &res) : DXGI_ERROR_ACCESS_LOST;
+                    if (hr == DXGI_ERROR_WAIT_TIMEOUT && tries == 0 && !gotAny && impl_->dup) {
+                        hr = impl_->dup->AcquireNextFrame(2, &fi, &res);
                     }
-                    Sleep(20);
-                    continue;
-                }
-                if (wasPaused) {
-                    pausedTotalHns += (rawHns - pauseBeganHns);
-                    wasPaused = false;
-                    nextDiscontinuity = true;
-                    dirty = true;
-                }
+                    if (hr == DXGI_ERROR_WAIT_TIMEOUT) break;
+                    if (hr == DXGI_ERROR_ACCESS_LOST) {
+                        impl_->dup.Reset();
+                        if (impl_->foundOutput) impl_->foundOutput->DuplicateOutput(impl_->dev.Get(), &impl_->dup);
+                        break;
+                    }
+                    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+                        Log(L"gpu_recorder: DXGI device removed hr=0x%08X", (unsigned)hr);
+                        failed_.store(true);
+                        return false;
+                    }
+                    if (FAILED(hr)) break;
+                    gotAny = true;
 
-                LONGLONG nowActive = std::max<LONGLONG>(0, rawHns - pausedTotalHns);
-                LONGLONG nextDueHns = frameIndex * frameStepHns;
-                LONGLONG remHns = nextDueHns - nowActive;
-                UINT waitMs = remHns > 0 ? (UINT)std::clamp<LONGLONG>(remHns / 10'000LL, 1, 16) : 0;
-
-                DXGI_OUTDUPL_FRAME_INFO fi{};
-                ComPtr<IDXGIResource> res;
-                HRESULT hr = impl_->dup ? impl_->dup->AcquireNextFrame(waitMs, &fi, &res) : DXGI_ERROR_ACCESS_LOST;
-
-                if (hr == DXGI_ERROR_ACCESS_LOST) {
-                    // UAC / fullscreen mode switch: re-create duplication without losing the recording!
-                    impl_->dup.Reset();
-                    if (impl_->foundOutput) impl_->foundOutput->DuplicateOutput(impl_->dev.Get(), &impl_->dup);
-                    if (!impl_->dup) Sleep(15);
-                } else if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-                    Log(L"gpu_recorder: DXGI device removed hr=0x%08X", (unsigned)hr);
-                    failed_.store(true);
-                    break;
-                } else if (SUCCEEDED(hr)) {
-                    bool cursorTouchedCrop = false;
                     if (impl_->cfg.drawCursor && (fi.LastMouseUpdateTime.QuadPart > 0 || fi.PointerShapeBufferSize > 0)) {
-                        RECT oldCur{impl_->cursorPos.x, impl_->cursorPos.y,
-                                    impl_->cursorPos.x + impl_->cursorW, impl_->cursorPos.y + impl_->cursorH};
-                        bool wasIn = impl_->cursorVisible && RectsIntersect(oldCur, cropRect);
                         if (fi.LastMouseUpdateTime.QuadPart > 0) {
                             impl_->cursorVisible = fi.PointerPosition.Visible != FALSE;
                             impl_->cursorPos = fi.PointerPosition.Position;
@@ -741,10 +907,6 @@ bool Recorder::Start(const std::wstring& outMp4Path, const Config& cfg) {
                                     impl_->UpdateCursorTexture(cursorBgra, cw, ch);
                             }
                         }
-                        RECT newCur{impl_->cursorPos.x, impl_->cursorPos.y,
-                                    impl_->cursorPos.x + impl_->cursorW, impl_->cursorPos.y + impl_->cursorH};
-                        bool nowIn = impl_->cursorVisible && RectsIntersect(newCur, cropRect);
-                        cursorTouchedCrop = wasIn || nowIn;
                     }
 
                     bool contentTouchedCrop = false;
@@ -797,45 +959,91 @@ bool Recorder::Start(const std::wstring& outMp4Path, const Config& cfg) {
                             if (bx1 > bx0 && by1 > by0) {
                                 D3D11_BOX box{bx0, by0, 0, bx1, by1, 1};
                                 impl_->ctx->CopySubresourceRegion(impl_->cropBgra.Get(), 0, 0, 0, 0, desktopTex.Get(), 0, &box);
-                                dirty = true;
                             }
                         }
-                    } else if (cursorTouchedCrop) {
-                        dirty = true;
                     }
                     impl_->dup->ReleaseFrame();
-                } else if (hr != DXGI_ERROR_WAIT_TIMEOUT) {
-                    Sleep(2);
+                }
+                return true;
+            };
+
+            while (!stopReq_.load(std::memory_order_relaxed) && !failed_.load(std::memory_order_relaxed)) {
+                const bool isPaused = paused_.load(std::memory_order_relaxed);
+                if (isPaused) {
+                    if (!wasPaused) {
+                        LARGE_INTEGER now{};
+                        QueryPerformanceCounter(&now);
+                        wasPaused = true;
+                        pauseBeganTicks = now.QuadPart;
+                    }
+                    Sleep(15);
+                    continue;
+                }
+                if (wasPaused) {
+                    LARGE_INTEGER now{};
+                    QueryPerformanceCounter(&now);
+                    pausedTotalTicks += (now.QuadPart - pauseBeganTicks);
+                    wasPaused = false;
+                    nextDiscontinuity = true;
                 }
 
-                // Exact CFR emission: emit 1 frame per targetFps grid slot (up to 4 catch-up P-skip frames if stalled).
-                nowActive = activeHns();
-                int emittedThisIter = 0;
-                while (hasFirstFrame && nowActive >= frameIndex * frameStepHns && emittedThisIter < 4 &&
-                       !stopReq_.load(std::memory_order_relaxed)) {
-                    if (dirty) {
-                        impl_->ConvertCropToNv12(slot);
-                        lastEncodedSlot = slot;
-                        slot = (slot + 1) % kRingSize;
-                        dirty = false;
-                    }
-                    LONGLONG cfrPts = frameIndex * frameStepHns;
-                    if (!impl_->SubmitSlot(lastEncodedSlot, cfrPts, frameStepHns, nextDiscontinuity)) {
-                        failed_.store(true);
-                        break;
-                    }
-                    nextDiscontinuity = false;
-                    ++frameIndex;
-                    ++encodedFrames;
-                    ++emittedThisIter;
+                // Exact drift-free CFR grid: targetQpc = qpcStart + pausedTotal + frameIndex * freq / targetFps
+                const LONGLONG targetQpc = qpcStart.QuadPart + pausedTotalTicks +
+                                           (LONGLONG)(((__int64)frameIndex * freq.QuadPart) / targetFps);
+                WaitUntilQpc(hiResTimer, freq.QuadPart, targetQpc, stopReq_);
+                if (stopReq_.load(std::memory_order_relaxed)) break;
+
+                if (impl_->cfg.syntheticMotion) {
+                    LARGE_INTEGER now{};
+                    QueryPerformanceCounter(&now);
+                    double elapsedSec = (double)(now.QuadPart - qpcStart.QuadPart - pausedTotalTicks) / (double)freq.QuadPart;
+                    impl_->RenderSyntheticFrame(elapsedSec);
+                } else if (impl_->useGdi) {
+                    impl_->GrabGdiToCropBgra();
+                } else {
+                    if (!drainDda()) break;
                 }
-                if (failed_.load()) break;
-                if (emittedThisIter == 4 && activeHns() >= frameIndex * frameStepHns) Sleep(1);
+
+                // Acquire an exclusive free NV12 ring slot (never overwrite a surface still queued for NVENC).
+                {
+                    std::unique_lock<std::mutex> lk(qMu);
+                    while (slotBusy[nextSlot] && !stopReq_.load(std::memory_order_relaxed) && !failed_.load(std::memory_order_relaxed)) {
+                        qCv.wait_for(lk, std::chrono::milliseconds(5));
+                    }
+                    if (stopReq_.load(std::memory_order_relaxed) || failed_.load(std::memory_order_relaxed)) break;
+                }
+
+                impl_->ConvertCropToNv12(nextSlot);
+
+                // Exact drift-free 100ns timestamps (30fps -> 333333, 333333, 333334 -> exact 30/1 avg_frame_rate!).
+                const LONGLONG ptsHns = (frameIndex * 10'000'000LL) / targetFps;
+                const LONGLONG nextPtsHns = ((frameIndex + 1) * 10'000'000LL) / targetFps;
+                const LONGLONG durHns = nextPtsHns - ptsHns;
+
+                {
+                    std::lock_guard<std::mutex> lk(qMu);
+                    slotBusy[nextSlot] = true;
+                    queue.push_back({nextSlot, ptsHns, durHns, nextDiscontinuity});
+                }
+                qCv.notify_one();
+
+                nextDiscontinuity = false;
+                nextSlot = (nextSlot + 1) % kRingSize;
+                ++frameIndex;
             }
 
+            {
+                std::lock_guard<std::mutex> lk(qMu);
+                encodeDone = true;
+            }
+            qCv.notify_all();
+            if (encodeThread.joinable()) encodeThread.join();
+            if (hiResTimer) CloseHandle(hiResTimer);
+
             // Always finalize MP4 moov atom if at least 1 frame was encoded, even if DXGI stopped mid-session!
-            impl_->Shutdown(encodedFrames > 0);
-            if (encodedFrames > 0) failed_.store(false);
+            const int totalEncoded = encodedFrames.load();
+            impl_->Shutdown(totalEncoded > 0);
+            if (totalEncoded > 0) failed_.store(false);
             if (SUCCEEDED(tcom)) CoUninitialize();
             active_.store(false);
         });

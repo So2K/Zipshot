@@ -21,6 +21,7 @@ struct Config {
     int maxHeight = 1080;      // 0 = native, else GPU-downscale preserving aspect (e.g. 1080 for Telegram/mpv)
     bool drawCursor = true;
     bool adaptiveThrottle = true;  // step down FPS if GPU 3D load stalls VideoProcessor/encoder
+    bool syntheticMotion = false;  // self-test mode: render QPC-timed motion directly into cropBgra
 };
 
 // Native zero-copy screen recorder:

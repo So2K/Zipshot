@@ -6,6 +6,7 @@
 #include "updater.h"
 #include "video_editor.h"
 #include "settings_dialog.h"
+#include "gpu_recorder.h"
 #include <ole2.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -898,6 +899,26 @@ int RunTest(int argc, wchar_t** argv) {
         MessageLoop();
         Log(L"test-record done");
         return 0;
+    }
+    if (t == L"--test-video-bench" && argc >= 5) {
+        int fps = std::clamp(_wtoi(argv[2]), 10, 120);
+        int secs = std::clamp(_wtoi(argv[3]), 1, 30);
+        std::wstring outMp4 = argv[4];
+        HMONITOR mon = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{sizeof(mi)};
+        GetMonitorInfoW(mon, &mi);
+        gpu_recorder::Config cfg{};
+        cfg.monitor = mi.rcMonitor;
+        cfg.region = {mi.rcMonitor.left + 100, mi.rcMonitor.top + 100, mi.rcMonitor.left + 900, mi.rcMonitor.top + 550};
+        cfg.fps = fps;
+        cfg.quality = gpu_recorder::CqToMfQuality(23);
+        cfg.maxHeight = 1080;
+        cfg.drawCursor = false;
+        cfg.syntheticMotion = true;
+        gpu_recorder::Recorder rec;
+        if (!rec.Start(outMp4, cfg)) return 1;
+        Sleep((DWORD)(secs * 1000));
+        return rec.Stop() ? 0 : 1;
     }
     if (t == L"--test-hotkey-path" && argc >= 2) {
         // Same code path as Ctrl/Alt/PrtScn without the overlay: full + window.
