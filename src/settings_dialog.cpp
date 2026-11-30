@@ -332,6 +332,12 @@ struct SettingsDlg {
                        Tr(L"Нативный Zero-Copy GPU (VRAM)", L"Native Zero-Copy GPU (VRAM)"),
                        Tr(L"FFmpeg (NVENC/AMF/QSV/x264)", L"FFmpeg (NVENC/AMF/QSV/x264)")},
                       {L"auto", L"gpu_native", L"ffmpeg"});
+            addChoice(L"record", L"MaxHeight", L"1080", L"Макс. разрешение видео", L"Max video resolution",
+                      {Tr(L"1080p (рекомендуется для Telegram)", L"1080p (recommended for Telegram)"),
+                       Tr(L"720p (ультра-лёгкий файл)", L"720p (ultra-light file)"),
+                       L"1440p",
+                       Tr(L"Оригинал (без сжатия)", L"Original (native)")},
+                      {L"1080", L"720", L"1440", L"0"});
             addChoice(L"record", L"AudioSource", L"", L"Источник звука", L"Audio source",
                       {Tr(L"Без звука", L"None"), Tr(L"Звук системы (ПК)", L"System audio (PC)"),
                        Tr(L"Микрофон", L"Microphone"), Tr(L"Система + Микрофон", L"System + Microphone")},

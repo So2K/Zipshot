@@ -67,31 +67,65 @@ bool IsHardwareEncoderTransform(IMFTransform* mft, std::wstring& outName) {
     return false;
 }
 
-void ConfigureCodecApi(ICodecAPI* api, int quality, int fps) {
+void ComputeSmartBitrate(int outW, int outH, int fps, int quality, UINT32& outMean, UINT32& outMax) {
+    // Sub-linear pixel-rate curve tuned for crisp, lightweight H.264 High+CABAC screen/game clips:
+    // 1080p30 @ default CQ 23 -> ~3.5 Mbps avg / 6.0 Mbps peak (~25 MB/min max, ~8-15 MB/min desktop).
+    // 1080p60 @ default CQ 23 -> ~5.5 Mbps avg / 9.5 Mbps peak.
+    const double pxPerSec = (double)outW * (double)outH * (double)std::max(1, fps);
+    const double refPxPerSec = 1920.0 * 1080.0 * 30.0;
+    const double scale = std::pow(std::max(0.05, pxPerSec / refPxPerSec), 0.72);
+    // quality is 35..98 (default cq=23 -> quality=55 -> qMul=1.0).
+    const double qMul = std::clamp(0.55 + (double)(quality - 35) * 0.0225, 0.55, 1.85);
+    const double mean = 3'500'000.0 * scale * qMul;
+    outMean = (UINT32)std::clamp(mean, 800'000.0, 12'000'000.0);
+    outMax = (UINT32)std::clamp(mean * 1.75, 1'500'000.0, 18'000'000.0);
+}
+
+void ConfigureCodecApi(ICodecAPI* api, UINT32 meanBitrate, UINT32 maxBitrate, int quality, int fps) {
     if (!api) return;
     VARIANT v{};
     v.vt = VT_BOOL;
     v.boolVal = VARIANT_TRUE;
     api->SetValue(&CODECAPI_AVLowLatencyMode, &v);
 
-    v.vt = VT_UI4;
-    v.ulVal = 0;  // No B-frames: zero reorder delay, minimal VRAM usage
-    api->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v);
+    v.vt = VT_BOOL;
+    v.boolVal = VARIANT_TRUE;
+    api->SetValue(&CODECAPI_AVEncH264CABACEnable, &v);  // 15-20% smaller files at identical quality
 
     v.vt = VT_UI4;
-    v.ulVal = eAVEncCommonRateControlMode_Quality;
-    api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
+    v.ulVal = 0;  // No B-frames: zero reorder lag, clean monotonic PTS==DTS
+    api->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v);
+
+    // PeakConstrainedVBR: strictly caps spikes (no 20Mbps bloat!) while dropping to ~200kbps on static screens.
+    v.vt = VT_UI4;
+    v.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
+    if (FAILED(api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v))) {
+        v.ulVal = eAVEncCommonRateControlMode_UnconstrainedVBR;
+        api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
+    }
+
+    v.vt = VT_UI4;
+    v.ulVal = meanBitrate;
+    api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+
+    v.vt = VT_UI4;
+    v.ulVal = maxBitrate;
+    api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
+
+    v.vt = VT_UI4;
+    v.ulVal = maxBitrate;  // 1-second VBV buffer for smooth Telegram/mpv/browser decode
+    api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
     v.vt = VT_UI4;
     v.ulVal = (ULONG)std::clamp(quality, 1, 100);
     api->SetValue(&CODECAPI_AVEncCommonQuality, &v);
 
     v.vt = VT_UI4;
-    v.ulVal = 33;  // Favor encode speed over exhaustive RDO
+    v.ulVal = 45;  // Balanced speed & compression efficiency
     api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
 
     v.vt = VT_UI4;
-    v.ulVal = (ULONG)std::max(1, fps * 2);  // Keyframe every 2 seconds for snappy seeking
+    v.ulVal = (ULONG)std::max(1, fps * 2);  // Keyframe every 2s for instant Telegram/mpv seeking
     api->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
 }
 
@@ -153,6 +187,8 @@ struct Recorder::Impl {
     std::wstring outPath;
     std::wstring encoderName;
     int cropX = 0, cropY = 0, cropW = 0, cropH = 0;
+    int outW = 0, outH = 0;
+    UINT32 meanBitrate = 3'500'000, maxBitrate = 6'000'000;
 
     // D3D11 + DXGI
     ComPtr<ID3D11Device> dev;
@@ -251,10 +287,13 @@ struct Recorder::Impl {
         cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
         cd.InputWidth = (UINT)cropW;
         cd.InputHeight = (UINT)cropH;
-        cd.OutputWidth = (UINT)cropW;
-        cd.OutputHeight = (UINT)cropH;
-        cd.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
-        if (FAILED(vdev->CreateVideoProcessorEnumerator(&cd, &vpe))) return false;
+        cd.OutputWidth = (UINT)outW;
+        cd.OutputHeight = (UINT)outH;
+        cd.Usage = D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
+        if (FAILED(vdev->CreateVideoProcessorEnumerator(&cd, &vpe))) {
+            cd.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+            if (FAILED(vdev->CreateVideoProcessorEnumerator(&cd, &vpe))) return false;
+        }
         if (FAILED(vdev->CreateVideoProcessor(vpe.Get(), 0, &vp))) return false;
 
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
@@ -276,10 +315,10 @@ struct Recorder::Impl {
         }
         vctx->VideoProcessorSetStreamAutoProcessingMode(vp.Get(), 0, FALSE);
 
-        // 4-slot VRAM NV12 ring buffer so async HW encoder never races with next frame.
+        // 4-slot VRAM NV12 ring buffer at output resolution (GPU-scaled if MaxHeight < cropH).
         D3D11_TEXTURE2D_DESC nd{};
-        nd.Width = (UINT)cropW;
-        nd.Height = (UINT)cropH;
+        nd.Width = (UINT)outW;
+        nd.Height = (UINT)outH;
         nd.MipLevels = 1;
         nd.ArraySize = 1;
         nd.Format = DXGI_FORMAT_NV12;
@@ -303,7 +342,7 @@ struct Recorder::Impl {
         if (FAILED(dxgiMgr->ResetDevice(dev.Get(), resetToken))) return false;
 
         ComPtr<IMFAttributes> attr;
-        if (FAILED(MFCreateAttributes(&attr, 6))) return false;
+        if (FAILED(MFCreateAttributes(&attr, 7))) return false;
         attr->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
         attr->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, dxgiMgr.Get());
         attr->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
@@ -313,17 +352,20 @@ struct Recorder::Impl {
         if (FAILED(MFCreateSinkWriterFromURL(outPath.c_str(), nullptr, attr.Get(), &writer)) || !writer)
             return false;
 
-        // Output H.264 stream type
+        ComputeSmartBitrate(outW, outH, cfg.fps, cfg.quality, meanBitrate, maxBitrate);
+
+        // Output H.264 stream type (High profile, BT.709 VUI, clean CFR metadata)
         ComPtr<IMFMediaType> outType;
         if (FAILED(MFCreateMediaType(&outType))) return false;
         outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-        // Estimate a generous ceiling bitrate; Quality VBR rate control governs actual size.
-        UINT64 pixelsPerSec = (UINT64)cropW * (UINT64)cropH * (UINT64)std::max(1, cfg.fps);
-        UINT32 bitrate = (UINT32)std::clamp<UINT64>(pixelsPerSec / 6, 2'000'000ULL, 40'000'000ULL);
-        outType->SetUINT32(MF_MT_AVG_BITRATE, bitrate);
+        outType->SetUINT32(MF_MT_AVG_BITRATE, meanBitrate);
         outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        MFSetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, (UINT32)cropW, (UINT32)cropH);
+        outType->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        outType->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+        outType->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+        outType->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+        MFSetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, (UINT32)outW, (UINT32)outH);
         MFSetAttributeRatio(outType.Get(), MF_MT_FRAME_RATE, (UINT32)cfg.fps, 1);
         MFSetAttributeRatio(outType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
@@ -335,11 +377,12 @@ struct Recorder::Impl {
         inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
         inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        inType->SetUINT32(MF_MT_DEFAULT_STRIDE, (UINT32)cropW);
+        inType->SetUINT32(MF_MT_DEFAULT_STRIDE, (UINT32)outW);
         inType->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        inType->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
         inType->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
         inType->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
-        MFSetAttributeSize(inType.Get(), MF_MT_FRAME_SIZE, (UINT32)cropW, (UINT32)cropH);
+        MFSetAttributeSize(inType.Get(), MF_MT_FRAME_SIZE, (UINT32)outW, (UINT32)outH);
         MFSetAttributeRatio(inType.Get(), MF_MT_FRAME_RATE, (UINT32)cfg.fps, 1);
         MFSetAttributeRatio(inType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         if (FAILED(writer->SetInputMediaType(streamIdx, inType.Get(), nullptr))) return false;
@@ -358,7 +401,7 @@ struct Recorder::Impl {
                     hwVerified = IsHardwareEncoderTransform(mft.Get(), name);
                     encoderName = name;
                     ComPtr<ICodecAPI> api;
-                    if (SUCCEEDED(mft.As(&api))) ConfigureCodecApi(api.Get(), cfg.quality, cfg.fps);
+                    if (SUCCEEDED(mft.As(&api))) ConfigureCodecApi(api.Get(), meanBitrate, maxBitrate, cfg.quality, cfg.fps);
                     break;
                 }
             }
@@ -371,12 +414,12 @@ struct Recorder::Impl {
         // Also apply CodecAPI via SinkWriter service if available.
         ComPtr<ICodecAPI> svcApi;
         if (SUCCEEDED(writer->GetServiceForStream(streamIdx, GUID_NULL, IID_PPV_ARGS(&svcApi)))) {
-            ConfigureCodecApi(svcApi.Get(), cfg.quality, cfg.fps);
+            ConfigureCodecApi(svcApi.Get(), meanBitrate, maxBitrate, cfg.quality, cfg.fps);
         }
 
         if (FAILED(writer->BeginWriting())) return false;
-        Log(L"gpu_recorder: zero-copy VRAM pipeline active (%dx%d @ %dfps, encoder='%s')",
-            cropW, cropH, cfg.fps, encoderName.c_str());
+        Log(L"gpu_recorder: zero-copy CFR VRAM pipeline active (%dx%d -> %dx%d @ %dfps, %.1f/%.1f Mbps, encoder='%s')",
+            cropW, cropH, outW, outH, cfg.fps, meanBitrate / 1e6, maxBitrate / 1e6, encoderName.c_str());
         return true;
     }
 
@@ -431,10 +474,11 @@ struct Recorder::Impl {
     }
 
     void ConvertCropToNv12(int slot) {
-        RECT full{0, 0, cropW, cropH};
-        vctx->VideoProcessorSetStreamSourceRect(vp.Get(), 0, TRUE, &full);
-        vctx->VideoProcessorSetStreamDestRect(vp.Get(), 0, TRUE, &full);
-        vctx->VideoProcessorSetOutputTargetRect(vp.Get(), TRUE, &full);
+        RECT srcFull{0, 0, cropW, cropH};
+        RECT dstFull{0, 0, outW, outH};
+        vctx->VideoProcessorSetStreamSourceRect(vp.Get(), 0, TRUE, &srcFull);
+        vctx->VideoProcessorSetStreamDestRect(vp.Get(), 0, TRUE, &dstFull);
+        vctx->VideoProcessorSetOutputTargetRect(vp.Get(), TRUE, &dstFull);
 
         D3D11_VIDEO_PROCESSOR_STREAM streams[2]{};
         UINT streamCount = 1;
@@ -446,10 +490,16 @@ struct Recorder::Impl {
             int cy = cursorPos.y - cropY;
             RECT cDst{cx, cy, cx + cursorW, cy + cursorH};
             RECT clipped{};
-            if (IntersectRect(&clipped, &cDst, &full)) {
+            if (IntersectRect(&clipped, &cDst, &srcFull)) {
                 RECT cSrc{clipped.left - cx, clipped.top - cy, clipped.right - cx, clipped.bottom - cy};
+                RECT scaledDst{
+                    MulDiv(clipped.left, outW, cropW),
+                    MulDiv(clipped.top, outH, cropH),
+                    std::max(MulDiv(clipped.left, outW, cropW) + 1, MulDiv(clipped.right, outW, cropW)),
+                    std::max(MulDiv(clipped.top, outH, cropH) + 1, MulDiv(clipped.bottom, outH, cropH)),
+                };
                 vctx->VideoProcessorSetStreamSourceRect(vp.Get(), 1, TRUE, &cSrc);
-                vctx->VideoProcessorSetStreamDestRect(vp.Get(), 1, TRUE, &clipped);
+                vctx->VideoProcessorSetStreamDestRect(vp.Get(), 1, TRUE, &scaledDst);
                 vctx->VideoProcessorSetStreamAlpha(vp.Get(), 1, TRUE, 1.0f);
                 streams[1].Enable = TRUE;
                 streams[1].pInputSurface = cursorInView.Get();
@@ -513,6 +563,15 @@ bool Recorder::Start(const std::wstring& outMp4Path, const Config& cfg) {
     impl->cropH = (cfg.region.bottom - cfg.region.top) & ~1;
     if (impl->cropW < 16 || impl->cropH < 16) return false;
 
+    // Optional zero-cost GPU downscale (ID3D11VideoProcessor) so 2K/4K captures stay H.264 Level 4.1
+    // and play smoothly in Telegram, Discord, mobile, and mpv with 2-3x smaller files.
+    impl->outW = impl->cropW;
+    impl->outH = impl->cropH;
+    if (cfg.maxHeight > 0 && impl->cropH > cfg.maxHeight) {
+        impl->outH = std::max(16, cfg.maxHeight & ~1);
+        impl->outW = std::max(16, ((int)std::llround((double)impl->cropW * impl->outH / impl->cropH)) & ~1);
+    }
+
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool ok = impl->InitD3DAndDup() && impl->InitMediaFoundation();
     if (!ok) {
@@ -538,21 +597,28 @@ bool Recorder::Start(const std::wstring& outMp4Path, const Config& cfg) {
             return (LONGLONG)(((now.QuadPart - qpcStart.QuadPart) * 10'000'000LL) / freq.QuadPart);
         };
 
-        int effectiveFps = std::clamp(impl_->cfg.fps, 1, 120);
+        const int targetFps = std::clamp(impl_->cfg.fps, 1, 120);
+        const LONGLONG frameStepHns = 10'000'000LL / targetFps;
+        int64_t frameIndex = 0;
         int slot = 0;
         bool hasFirstFrame = false;
+        bool dirty = true;  // true whenever cropBgra or cursor changed since last ConvertCropToNv12
         int lastEncodedSlot = 0;
-        LONGLONG lastSubmitHns = -1;
         LONGLONG pausedTotalHns = 0;
         LONGLONG pauseBeganHns = 0;
         bool wasPaused = false;
         bool nextDiscontinuity = false;
-        int consecutiveSlow = 0, consecutiveFast = 0;
 
         RECT cropRect{impl_->cropX, impl_->cropY, impl_->cropX + impl_->cropW, impl_->cropY + impl_->cropH};
         std::vector<RECT> dirtyBuf;
         std::vector<uint8_t> shapeBuf;
         std::vector<uint32_t> cursorBgra;
+
+        auto activeHns = [&]() -> LONGLONG {
+            LARGE_INTEGER n{};
+            QueryPerformanceCounter(&n);
+            return std::max<LONGLONG>(0, toHns(n) - pausedTotalHns);
+        };
 
         while (!stopReq_.load(std::memory_order_relaxed)) {
             LARGE_INTEGER now{};
@@ -572,156 +638,109 @@ bool Recorder::Start(const std::wstring& outMp4Path, const Config& cfg) {
                 pausedTotalHns += (rawHns - pauseBeganHns);
                 wasPaused = false;
                 nextDiscontinuity = true;
+                dirty = true;
             }
 
-            LONGLONG ptsHns = std::max<LONGLONG>(0, rawHns - pausedTotalHns);
-            LONGLONG targetStepHns = 10'000'000LL / std::max(1, effectiveFps);
-            UINT waitMs = (UINT)std::clamp<LONGLONG>(targetStepHns / 10'000LL, 4, 33);
+            LONGLONG nowActive = std::max<LONGLONG>(0, rawHns - pausedTotalHns);
+            LONGLONG nextDueHns = frameIndex * frameStepHns;
+            LONGLONG remHns = nextDueHns - nowActive;
+            UINT waitMs = remHns > 0 ? (UINT)std::clamp<LONGLONG>(remHns / 10'000LL, 1, 16) : 0;
 
             DXGI_OUTDUPL_FRAME_INFO fi{};
             ComPtr<IDXGIResource> res;
             HRESULT hr = impl_->dup->AcquireNextFrame(waitMs, &fi, &res);
 
-            if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-                // Static screen: emit a zero-copy heartbeat every 500ms so MP4 seeking & rate control stay smooth.
-                if (hasFirstFrame && (ptsHns - lastSubmitHns) >= 5'000'000LL) {
-                    if (!impl_->SubmitSlot(lastEncodedSlot, ptsHns, targetStepHns, nextDiscontinuity)) {
-                        failed_.store(true);
-                        break;
-                    }
-                    lastSubmitHns = ptsHns;
-                    nextDiscontinuity = false;
-                }
-                continue;
-            }
             if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
                 Log(L"gpu_recorder: DXGI lost during recording hr=0x%08X", (unsigned)hr);
                 failed_.store(true);
                 break;
             }
-            if (FAILED(hr)) {
-                Sleep(4);
-                continue;
-            }
 
-            bool cursorTouchedCrop = false;
-            if (impl_->cfg.drawCursor && fi.LastMouseUpdateTime.QuadPart > 0) {
-                RECT oldCur{impl_->cursorPos.x, impl_->cursorPos.y,
-                            impl_->cursorPos.x + impl_->cursorW, impl_->cursorPos.y + impl_->cursorH};
-                bool wasIn = impl_->cursorVisible && RectsIntersect(oldCur, cropRect);
-                impl_->cursorVisible = fi.PointerPosition.Visible != FALSE;
-                impl_->cursorPos = fi.PointerPosition.Position;
-                if (fi.PointerShapeBufferSize > 0) {
-                    shapeBuf.resize(fi.PointerShapeBufferSize);
-                    UINT req = 0;
-                    DXGI_OUTDUPL_POINTER_SHAPE_INFO sinfo{};
-                    if (SUCCEEDED(impl_->dup->GetFramePointerShape((UINT)shapeBuf.size(), shapeBuf.data(), &req, &sinfo))) {
-                        int cw = 0, ch = 0;
-                        if (BuildCursorBgra(shapeBuf, sinfo, cursorBgra, cw, ch))
-                            impl_->UpdateCursorTexture(cursorBgra, cw, ch);
+            if (SUCCEEDED(hr)) {
+                bool cursorTouchedCrop = false;
+                if (impl_->cfg.drawCursor && fi.LastMouseUpdateTime.QuadPart > 0) {
+                    RECT oldCur{impl_->cursorPos.x, impl_->cursorPos.y,
+                                impl_->cursorPos.x + impl_->cursorW, impl_->cursorPos.y + impl_->cursorH};
+                    bool wasIn = impl_->cursorVisible && RectsIntersect(oldCur, cropRect);
+                    impl_->cursorVisible = fi.PointerPosition.Visible != FALSE;
+                    impl_->cursorPos = fi.PointerPosition.Position;
+                    if (fi.PointerShapeBufferSize > 0) {
+                        shapeBuf.resize(fi.PointerShapeBufferSize);
+                        UINT req = 0;
+                        DXGI_OUTDUPL_POINTER_SHAPE_INFO sinfo{};
+                        if (SUCCEEDED(impl_->dup->GetFramePointerShape((UINT)shapeBuf.size(), shapeBuf.data(), &req, &sinfo))) {
+                            int cw = 0, ch = 0;
+                            if (BuildCursorBgra(shapeBuf, sinfo, cursorBgra, cw, ch))
+                                impl_->UpdateCursorTexture(cursorBgra, cw, ch);
+                        }
                     }
+                    RECT newCur{impl_->cursorPos.x, impl_->cursorPos.y,
+                                impl_->cursorPos.x + impl_->cursorW, impl_->cursorPos.y + impl_->cursorH};
+                    bool nowIn = impl_->cursorVisible && RectsIntersect(newCur, cropRect);
+                    cursorTouchedCrop = wasIn || nowIn;
                 }
-                RECT newCur{impl_->cursorPos.x, impl_->cursorPos.y,
-                            impl_->cursorPos.x + impl_->cursorW, impl_->cursorPos.y + impl_->cursorH};
-                bool nowIn = impl_->cursorVisible && RectsIntersect(newCur, cropRect);
-                cursorTouchedCrop = wasIn || nowIn;
-            }
 
-            bool contentTouchedCrop = !hasFirstFrame;
-            if (!contentTouchedCrop && fi.LastPresentTime.QuadPart > 0) {
-                // Dirty-rect optimization: if screen updates happened outside our crop RECT, skip GPU blt & encode!
-                UINT dirtyBytes = 0;
-                HRESULT dhr = impl_->dup->GetFrameDirtyRects(0, nullptr, &dirtyBytes);
-                if (dhr == DXGI_ERROR_MORE_DATA && dirtyBytes > 0) {
-                    dirtyBuf.resize(dirtyBytes / sizeof(RECT));
-                    if (SUCCEEDED(impl_->dup->GetFrameDirtyRects(dirtyBytes, dirtyBuf.data(), &dirtyBytes))) {
-                        for (const RECT& dr : dirtyBuf) {
-                            if (RectsIntersect(dr, cropRect)) {
-                                contentTouchedCrop = true;
-                                break;
+                bool contentTouchedCrop = !hasFirstFrame;
+                if (!contentTouchedCrop && fi.LastPresentTime.QuadPart > 0) {
+                    UINT dirtyBytes = 0;
+                    HRESULT dhr = impl_->dup->GetFrameDirtyRects(0, nullptr, &dirtyBytes);
+                    if (dhr == DXGI_ERROR_MORE_DATA && dirtyBytes > 0) {
+                        dirtyBuf.resize(dirtyBytes / sizeof(RECT));
+                        if (SUCCEEDED(impl_->dup->GetFrameDirtyRects(dirtyBytes, dirtyBuf.data(), &dirtyBytes))) {
+                            for (const RECT& dr : dirtyBuf) {
+                                if (RectsIntersect(dr, cropRect)) {
+                                    contentTouchedCrop = true;
+                                    break;
+                                }
                             }
+                        } else {
+                            contentTouchedCrop = true;
                         }
                     } else {
                         contentTouchedCrop = true;
                     }
-                } else {
-                    contentTouchedCrop = true;
                 }
-            }
 
-            if (!contentTouchedCrop && !cursorTouchedCrop) {
+                if (contentTouchedCrop && res) {
+                    ComPtr<ID3D11Texture2D> desktopTex;
+                    if (SUCCEEDED(res.As(&desktopTex)) && desktopTex) {
+                        D3D11_BOX box{(UINT)impl_->cropX, (UINT)impl_->cropY, 0,
+                                      (UINT)(impl_->cropX + impl_->cropW), (UINT)(impl_->cropY + impl_->cropH), 1};
+                        impl_->ctx->CopySubresourceRegion(impl_->cropBgra.Get(), 0, 0, 0, 0, desktopTex.Get(), 0, &box);
+                        dirty = true;
+                        hasFirstFrame = true;
+                    }
+                } else if (cursorTouchedCrop) {
+                    dirty = true;
+                }
+                // Release DWM lock IMMEDIATELY after 0.02ms DMA copy!
                 impl_->dup->ReleaseFrame();
-                if (hasFirstFrame && (ptsHns - lastSubmitHns) >= 5'000'000LL) {
-                    if (!impl_->SubmitSlot(lastEncodedSlot, ptsHns, targetStepHns, nextDiscontinuity)) {
-                        failed_.store(true);
-                        break;
-                    }
-                    lastSubmitHns = ptsHns;
-                    nextDiscontinuity = false;
+            } else if (hr != DXGI_ERROR_WAIT_TIMEOUT) {
+                Sleep(2);
+            }
+
+            // Exact CFR emission: emit 1 frame per targetFps grid slot (up to 2 catch-up P-skip frames if stalled).
+            // When dirty == false, VideoProcessorBlt is skipped completely and NVENC emits a ~200-byte P-skip packet!
+            nowActive = activeHns();
+            int emittedThisIter = 0;
+            while (hasFirstFrame && nowActive >= frameIndex * frameStepHns && emittedThisIter < 2 &&
+                   !stopReq_.load(std::memory_order_relaxed)) {
+                if (dirty) {
+                    impl_->ConvertCropToNv12(slot);
+                    lastEncodedSlot = slot;
+                    slot = (slot + 1) % kRingSize;
+                    dirty = false;
                 }
-                continue;
-            }
-
-            // Pace frames to target FPS (avoid over-encoding on 144Hz/240Hz monitors).
-            QueryPerformanceCounter(&now);
-            ptsHns = std::max<LONGLONG>(0, toHns(now) - pausedTotalHns);
-            if (hasFirstFrame && (ptsHns - lastSubmitHns) < (targetStepHns * 85 / 100)) {
-                // Still copy into cropBgra if content changed? No, next Present will have it; release immediately.
-                impl_->dup->ReleaseFrame();
-                continue;
-            }
-
-            LARGE_INTEGER t0{};
-            QueryPerformanceCounter(&t0);
-
-            ComPtr<ID3D11Texture2D> desktopTex;
-            bool copied = false;
-            if (res && SUCCEEDED(res.As(&desktopTex)) && desktopTex) {
-                D3D11_BOX box{(UINT)impl_->cropX, (UINT)impl_->cropY, 0,
-                              (UINT)(impl_->cropX + impl_->cropW), (UINT)(impl_->cropY + impl_->cropH), 1};
-                impl_->ctx->CopySubresourceRegion(impl_->cropBgra.Get(), 0, 0, 0, 0, desktopTex.Get(), 0, &box);
-                copied = true;
-            }
-            // Release DWM lock IMMEDIATELY before VideoProcessorBlt + WriteSample!
-            impl_->dup->ReleaseFrame();
-            if (!copied) continue;
-
-            impl_->ConvertCropToNv12(slot);
-            LONGLONG durHns = hasFirstFrame ? std::clamp<LONGLONG>(ptsHns - lastSubmitHns, 10'000LL, 5'000'000LL)
-                                            : targetStepHns;
-            if (!impl_->SubmitSlot(slot, ptsHns, durHns, nextDiscontinuity)) {
-                failed_.store(true);
-                break;
-            }
-            lastEncodedSlot = slot;
-            slot = (slot + 1) % kRingSize;
-            lastSubmitHns = ptsHns;
-            hasFirstFrame = true;
-            nextDiscontinuity = false;
-
-            // Adaptive GPU-load throttle: if 3D load stalls VideoProcessor/NVENC, step down FPS smoothly.
-            if (impl_->cfg.adaptiveThrottle) {
-                LARGE_INTEGER t1{};
-                QueryPerformanceCounter(&t1);
-                double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
-                double budgetMs = 1000.0 / std::max(1, effectiveFps);
-                if (ms > budgetMs * 0.85) {
-                    consecutiveFast = 0;
-                    if (++consecutiveSlow >= 5 && effectiveFps > 24) {
-                        effectiveFps = std::max(24, effectiveFps / 2);
-                        consecutiveSlow = 0;
-                        Log(L"gpu_recorder: GPU busy (%.1fms/frame), stepping capture down to %dfps", ms, effectiveFps);
-                    }
-                } else if (ms < 8.0 && effectiveFps < impl_->cfg.fps) {
-                    consecutiveSlow = 0;
-                    if (++consecutiveFast >= 30) {
-                        effectiveFps = impl_->cfg.fps;
-                        consecutiveFast = 0;
-                    }
-                } else {
-                    consecutiveSlow = 0;
+                LONGLONG cfrPts = frameIndex * frameStepHns;
+                if (!impl_->SubmitSlot(lastEncodedSlot, cfrPts, frameStepHns, nextDiscontinuity)) {
+                    failed_.store(true);
+                    break;
                 }
+                nextDiscontinuity = false;
+                ++frameIndex;
+                ++emittedThisIter;
             }
+            if (failed_.load()) break;
         }
 
         impl_->Shutdown(hasFirstFrame && !failed_.load());

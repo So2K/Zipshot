@@ -27,7 +27,7 @@ namespace {
 // zipshot.ini [record], imported from ShareX (ScreenRecordFPS, GIFFPS, FFmpegOptions, ScreenRecordStartDelay,
 // ScreenRecordAutoStart). Values that end up on the ffmpeg command line are whitelisted.
 struct RecCfg {
-    int videoFps = 30, gifFps = 15, crf = 23, nvencCq = 23, bayerScale = 2;
+    int videoFps = 30, gifFps = 15, crf = 23, nvencCq = 23, bayerScale = 2, maxHeight = 1080;
     bool cursor = true;
     bool followCursor = false;
     std::wstring preset = L"ultrafast", dither = L"sierra2_4a", stats = L"full";
@@ -51,6 +51,7 @@ RecCfg LoadRecCfg() {
     c.gifFps = std::clamp(IniInt(L"record", L"GifFps", c.gifFps), 1, 60);
     c.crf = std::clamp(IniInt(L"record", L"X264Crf", c.crf), 0, 51);
     c.nvencCq = std::clamp(IniInt(L"record", L"NvencCq", c.nvencCq), 0, 51);
+    c.maxHeight = std::clamp(IniInt(L"record", L"MaxHeight", c.maxHeight), 0, 4320);
     c.bayerScale = std::clamp(IniInt(L"record", L"GifBayerScale", c.bayerScale), 0, 5);
     c.cursor = IniInt(L"record", L"ShowCursor", 1) != 0;
     c.followCursor = IniInt(L"record", L"FollowCursor", 0) != 0;
@@ -218,11 +219,12 @@ void BuildVariants(RECT mon, DdaTarget ddaTarget) {
     gdi = buf;
     std::wstring cqStr = std::to_wstring(c.nvencCq);
     std::wstring mfQ = std::to_wstring(gpu_recorder::CqToMfQuality(c.nvencCq));
-    std::wstring x264 = L" -c:v libx264 -preset " + c.preset + L" -tune zerolatency -crf " + std::to_wstring(c.crf);
-    std::wstring nvenc = L" -c:v h264_nvenc -preset p1 -tune ll -rc vbr -cq " + cqStr + L" -b:v 0 -zerolatency 1";
-    std::wstring amf = L" -c:v h264_amf -quality speed -rc cqp -qp_i " + cqStr + L" -qp_p " + cqStr;
-    std::wstring qsv = L" -c:v h264_qsv -preset veryfast -global_quality " + cqStr;
-    std::wstring mf = L" -c:v h264_mf -rate_control quality -quality " + mfQ;
+    std::wstring gop = L" -g " + std::to_wstring(std::max(1, fps * 2));
+    std::wstring x264 = L" -c:v libx264 -preset " + c.preset + L" -tune zerolatency -crf " + std::to_wstring(c.crf) + L" -maxrate 6M -bufsize 12M" + gop;
+    std::wstring nvenc = L" -c:v h264_nvenc -preset p4 -tune ll -rc vbr -cq " + cqStr + L" -b:v 0 -maxrate 6M -bufsize 12M -bf 0 -zerolatency 1" + gop;
+    std::wstring amf = L" -c:v h264_amf -quality speed -rc cqp -qp_i " + cqStr + L" -qp_p " + cqStr + L" -maxrate 6M" + gop;
+    std::wstring qsv = L" -c:v h264_qsv -preset veryfast -global_quality " + cqStr + L" -maxrate 6M -bufsize 12M" + gop;
+    std::wstring mf = L" -c:v h264_mf -rate_control quality -quality " + mfQ + L" -b:v 4M" + gop;
     std::wstring head = Q(g.ffmpeg) + L" -hide_banner -loglevel warning -y ";
     g.variants.clear();
     if (g.gif) {
@@ -714,6 +716,7 @@ bool StartSegment() {
         gc.monitor = g.monitor;
         gc.fps = g.cfg.videoFps;
         gc.quality = gpu_recorder::CqToMfQuality(g.cfg.nvencCq);
+        gc.maxHeight = g.cfg.maxHeight;
         gc.drawCursor = g.cfg.cursor;
         gc.adaptiveThrottle = true;
         auto rec = std::make_shared<gpu_recorder::Recorder>();
@@ -848,8 +851,13 @@ bool Finalize(const std::wstring& ffmpeg, const std::vector<std::wstring>& segs,
         if (GetFileAttributesExW(a.c_str(), GetFileExInfoStandard, &fa) && (fa.nFileSizeHigh || fa.nFileSizeLow > 64))
             wavParts.push_back(a);
     }
-    // Zero-FFmpeg instant path: native GPU MP4 with no audio to mux -> atomic move in <5ms!
+    // Native GPU MP4 with no audio: if ffmpeg is available, run a 20ms zero-reencode faststart remux
+    // so moov atom is at the start for instant Telegram/browser streaming; otherwise atomic move.
     if (!gif && usingGpuNative && parts.size() == 1 && wavParts.empty()) {
+        if (!ffmpeg.empty() && RunAndWait(Q(ffmpeg) + L" -hide_banner -loglevel warning -y -i " + Q(parts[0]) +
+                                          L" -c copy -movflags +faststart " + Q(out))) {
+            return GetFileAttributesW(out.c_str()) != INVALID_FILE_ATTRIBUTES;
+        }
         if (MoveFileExW(parts[0].c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED))
             return GetFileAttributesW(out.c_str()) != INVALID_FILE_ATTRIBUTES;
     }

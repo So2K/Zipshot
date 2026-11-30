@@ -18,6 +18,7 @@ struct Config {
     RECT monitor{};
     int fps = 30;
     int quality = 75;          // 1..100 (mapped from CRF/CQ)
+    int maxHeight = 1080;      // 0 = native, else GPU-downscale preserving aspect (e.g. 1080 for Telegram/mpv)
     bool drawCursor = true;
     bool adaptiveThrottle = true;  // step down FPS if GPU 3D load stalls VideoProcessor/encoder
 };
