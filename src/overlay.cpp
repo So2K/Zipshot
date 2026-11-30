@@ -304,8 +304,8 @@ LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_LBUTTONUP: {
         if (!o->dragging) return 0;
-        ReleaseCapture();
         o->dragging = false;
+        ReleaseCapture();
         bool click = std::abs(o->cur.x - o->anchor.x) < 4 && std::abs(o->cur.y - o->anchor.y) < 4;
         if (click && o->hasHover) o->Finish(true, o->hover);
         else o->Finish(!click, o->sel);

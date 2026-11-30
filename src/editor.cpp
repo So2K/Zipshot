@@ -573,6 +573,7 @@ struct Editor {
     int selected = -1;
     int editingText = -1;
     bool drawing = false, moving = false, cropping = false, panning = false;
+    bool releasingCapture = false;
     D2D1_POINT_2F dragStart{}, cropA{}, cropB{};
     POINT panStart{};
     float panOX = 0, panOY = 0;
@@ -3972,7 +3973,11 @@ struct Editor {
     }
 
     void MouseUp() {
-        ReleaseCapture();
+        if (GetCapture() == hwnd) {
+            releasingCapture = true;
+            ReleaseCapture();
+            releasingCapture = false;
+        }
         if (gripping) {
             gripping = false;
             return;
@@ -4294,7 +4299,7 @@ LRESULT CALLBACK EditorProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         e->MouseUp();
         return 0;
     case WM_CAPTURECHANGED:
-        if ((HWND)l != h) {
+        if ((HWND)l != h && !e->releasingCapture) {
             e->panning = e->moving = e->gripping = e->drawing = e->cropping = e->creatingRegion = false;
             e->regionDrag = 0;
             e->dragNode = -1;
