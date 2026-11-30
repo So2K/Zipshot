@@ -676,6 +676,7 @@ std::wstring Ini() { return ExeDir() + L"\\zipshot.ini"; }
 
 struct Preview {
     std::mutex mu;
+    HWND notify = nullptr;
     std::atomic<int> gen{0};
     bool running = false, pending = false, ready = false;
     Image thumb;   // fitted to the preview box
@@ -758,6 +759,7 @@ struct EffectsDlg {
         p->gen++;  // cancels a running pass
         {
             std::lock_guard<std::mutex> lk(p->mu);
+            p->notify = f.hwnd;
             if (p->running) {
                 p->pending = true;
                 return;
@@ -765,11 +767,11 @@ struct EffectsDlg {
             p->running = true;
         }
         int gen = p->gen.load(), bw = box.right - box.left, bh = box.bottom - box.top;
-        HWND h = f.hwnd;
-        std::thread([p, gen, bw, bh, h, s = src, st = stack] {
+        std::thread([p, gen, bw, bh, s = src, st = stack] {
             HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             Image r = ApplyEffects(*s, st, &p->gen, gen);
             Image t = r.empty() ? Image{} : ImgThumbnail(r, bw, bh);
+            HWND target = nullptr;
             {
                 std::lock_guard<std::mutex> lk(p->mu);
                 if (!r.empty() && p->gen.load() == gen) {
@@ -779,9 +781,10 @@ struct EffectsDlg {
                     p->ready = true;
                 }
                 p->running = false;
+                target = p->notify;
             }
             if (SUCCEEDED(hr)) CoUninitialize();
-            PostMessageW(h, WM_PREVIEW, 0, 0);
+            if (target) PostMessageW(target, WM_PREVIEW, 0, 0);
         }).detach();
     }
 
@@ -1171,6 +1174,11 @@ bool ShowImageEffectsDialog(HWND owner, ImagePtr src, std::vector<Effect>& stack
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
     }
     bool ok = RunForm(d->f);
+    {
+        std::lock_guard<std::mutex> lk(d->prev->mu);
+        d->prev->notify = nullptr;
+        d->prev->pending = false;
+    }
     d->prev->gen++;  // stop a pass still running
     if (ok) {
         stack = d->stack;

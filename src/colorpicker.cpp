@@ -493,6 +493,16 @@ LRESULT CALLBACK PickerProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             ReleaseCapture();
         }
         return 0;
+    case WM_CAPTURECHANGED:
+        if ((HWND)l != h) {
+            p->drag = D_None;
+            if (p->eyedropper) {
+                p->eyedropper = false;
+                p->screen = {};
+                p->Invalidate();
+            }
+        }
+        return 0;
     case WM_KEYDOWN:
         if (w == VK_ESCAPE) {
             if (p->eyedropper) {
@@ -568,11 +578,16 @@ bool ShowColorPicker(HWND owner, POINT at, float rgba[4]) {
     SetForegroundWindow(p.hwnd);
     MSG msg;
     bool quit = false;
+    int quitCode = 0;
     MSG replay{};
     bool haveReplay = false;
     while (!p.done) {
-        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) {
-            quit = true;
+        int r = GetMessageW(&msg, nullptr, 0, 0);
+        if (r <= 0) {
+            if (r == 0) {
+                quit = true;
+                quitCode = (int)msg.wParam;
+            }
             break;
         }
         // A click outside commits the colour first and is then replayed, so the shape that click starts
@@ -591,7 +606,7 @@ bool ShowColorPicker(HWND owner, POINT at, float rgba[4]) {
     SetWindowLongPtrW(p.hwnd, GWLP_USERDATA, 0);
     DestroyWindow(p.hwnd);
     if (owner) SetForegroundWindow(owner);
-    if (quit) PostQuitMessage(0);
+    if (quit) PostQuitMessage(quitCode);
     if (haveReplay) PostMessageW(replay.hwnd, replay.message, replay.wParam, replay.lParam);  // runs after the caller stored the colour
     if (!p.ok) return false;
     std::copy(p.cur, p.cur + 4, rgba);

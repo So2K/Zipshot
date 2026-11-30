@@ -36,14 +36,16 @@ bool FromSource(IWICBitmapSource* src, Image& out) {
         return false;
     UINT w, h;
     conv->GetSize(&w, &h);
-    if (!w || !h) return false;
-    out.w = w;
-    out.h = h;
-    out.px.resize((size_t)w * h);
-    if (FAILED(conv->CopyPixels(nullptr, w * 4, (UINT)(out.px.size() * 4), (BYTE*)out.px.data()))) return false;
-    out.alpha = false;
-    for (uint32_t p : out.px)
-        if ((p >> 24) != 255) { out.alpha = true; break; }
+    if (!w || !h || w > 16384 || h > 16384 || (uint64_t)w * h > 100'000'000ULL) return false;
+    Image tmp;
+    tmp.w = (int)w;
+    tmp.h = (int)h;
+    tmp.px.resize((size_t)w * h);
+    if (FAILED(conv->CopyPixels(nullptr, w * 4, (UINT)(tmp.px.size() * 4), (BYTE*)tmp.px.data()))) return false;
+    tmp.alpha = false;
+    for (uint32_t p : tmp.px)
+        if ((p >> 24) != 255) { tmp.alpha = true; break; }
+    out = std::move(tmp);
     return true;
 }
 
@@ -188,7 +190,7 @@ Image WavyEdges(const Image& bmp, int depth, int range, int sides, D2D1_COLOR_F 
     auto has = [&](int s) { return (sides & s) != 0; };
     std::vector<POINT> pts;
     int hwc = std::max(2, (bmp.w / range + 1) / 2 * 2) - 1, vwc = std::max(2, (bmp.h / range + 1) / 2 * 2) - 1;
-    int hwr = bmp.w / hwc, vwr = bmp.h / vwc;
+    int hwr = std::max(1, bmp.w / hwc), vwr = std::max(1, bmp.h / vwc);
     int step = std::min(std::max(1, range / depth), 10);
     auto wave = [](int t, int mx, int d) { return (int)((1 - std::cos(t * 3.14159265358979 / mx)) * d / 2); };
     if (has(Top)) {
@@ -404,6 +406,7 @@ Image CursorImage(int i) {
 // ---------------------------------------------------------------- steps
 
 std::wstring StepLabel(int n, int type) {
+    if (n <= 0) return std::to_wstring(n);
     if (type == 1 || type == 2) {  // Helpers.NumberToLetters
         std::wstring r;
         for (int num = n; --num >= 0; num /= 26) r.insert(r.begin(), (wchar_t)((type == 1 ? L'A' : L'a') + num % 26));

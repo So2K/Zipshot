@@ -65,7 +65,7 @@ void ParallelRows(int h, size_t pixels, Fn fn) {
 
 Image Blank(int w, int h, uint32_t argb = 0) {
     Image o;
-    if (w < 1 || h < 1) return o;
+    if (w < 1 || h < 1 || w > 16384 || h > 16384 || (uint64_t)w * h > 100'000'000ULL) return o;
     o.w = w;
     o.h = h;
     o.px.assign((size_t)w * h, argb);
@@ -225,9 +225,10 @@ bool DashOn(int style, float pos) {
 }
 
 Image Border(const Image& src, bool inside, int size, int dash, uint32_t color) {
-    size = std::max(1, size);
+    size = std::clamp(size, 1, 2000);
     Image in = Normalized(src);
     Image o = inside ? in : Blank(in.w + size * 2, in.h + size * 2);
+    if (o.empty()) return src;
     if (!inside)
         for (int y = 0; y < in.h; ++y)
             memcpy(&o.px[(size_t)(y + size) * o.w + size], &in.px[(size_t)y * in.w], (size_t)in.w * 4);
@@ -247,9 +248,12 @@ Image Border(const Image& src, bool inside, int size, int dash, uint32_t color) 
 
 Image Shadow(const Image& src, float opacity, int size, float darkness, uint32_t color, int ox, int oy, bool autoResize) {
     opacity = std::clamp(opacity, .1f, 1.f);
-    size = std::max(0, size);
+    size = std::clamp(size, 0, 500);
+    ox = std::clamp(ox, -2000, 2000);
+    oy = std::clamp(oy, -2000, 2000);
     Image in = Normalized(src);
     int sw = in.w + size * 2, sh = in.h + size * 2;
+    if (sw < 1 || sh < 1 || sw > 16384 || sh > 16384 || (uint64_t)sw * sh > 100'000'000ULL) return src;
     std::vector<uint32_t> mask((size_t)sw * sh, 0);
     float ca = (color >> 24) / 255.f * opacity;
     for (int y = 0; y < in.h; ++y)
@@ -269,6 +273,7 @@ Image Shadow(const Image& src, float opacity, int size, float darkness, uint32_t
         o = Blank(in.w, in.h);
         sx = -size + ox, sy = -size + oy, ix = iy = 0;
     }
+    if (o.empty()) return src;
     for (int y = 0; y < sh; ++y) {
         int dy = y + sy;
         if (dy < 0 || dy >= o.h) continue;
@@ -647,7 +652,8 @@ Image ImgResize(const Image& src, int w, int h, int mode) {
                                    : mode == RS_Bilinear           ? WICBitmapInterpolationModeLinear
                                                                    : WICBitmapInterpolationModeNearestNeighbor;
     Image o = Blank(w, h);
-    if (!f || FAILED(f->CreateBitmapFromMemory(in.w, in.h, GUID_WICPixelFormat32bppPBGRA, in.w * 4, (UINT)pm.size() * 4, (BYTE*)pm.data(), &bmp)) ||
+    if (o.empty() || !f ||
+        FAILED(f->CreateBitmapFromMemory(in.w, in.h, GUID_WICPixelFormat32bppPBGRA, in.w * 4, (UINT)pm.size() * 4, (BYTE*)pm.data(), &bmp)) ||
         FAILED(f->CreateBitmapScaler(&sc)) || FAILED(sc->Initialize(bmp.Get(), w, h, m)) ||
         FAILED(sc->CopyPixels(nullptr, w * 4, (UINT)o.px.size() * 4, (BYTE*)o.px.data())))
         return {};
@@ -657,10 +663,12 @@ Image ImgResize(const Image& src, int w, int h, int mode) {
 }
 
 Image ImgCanvas(const Image& src, int l, int t, int r, int b, uint32_t argb) {
-    int nw = src.w + l + r, nh = src.h + t + b;
-    if (nw < 1 || nh < 1) return {};
+    int64_t nw64 = (int64_t)src.w + l + r, nh64 = (int64_t)src.h + t + b;
+    if (nw64 < 1 || nh64 < 1 || nw64 > 16384 || nh64 > 16384) return {};
+    int nw = (int)nw64, nh = (int)nh64;
     Image in = Normalized(src);
     Image o = Blank(nw, nh, argb);
+    if (o.empty()) return {};
     for (int y = 0; y < in.h; ++y) {
         int dy = y + t;
         if (dy < 0 || dy >= nh) continue;
@@ -911,7 +919,17 @@ std::vector<Effect> LoadEffectStack() {
             for (size_t p = 0; p <= vals.size() && k < kEffects[type].count;) {
                 size_t q = vals.find(L';', p);
                 if (q == std::wstring::npos) q = vals.size();
-                if (q > p) e.v[k] = _wtof(vals.substr(p, q - p).c_str());
+                if (q > p) {
+                    double v = _wtof(vals.substr(p, q - p).c_str());
+                    if (std::isfinite(v)) {
+                        const auto& pd = kEffects[type].params[k];
+                        if (pd.kind == PK_Int || pd.kind == PK_Float || pd.kind == PK_Choice)
+                            v = std::clamp(v, pd.lo, pd.hi);
+                        else if (pd.kind == PK_Bool)
+                            v = v != 0.0 ? 1.0 : 0.0;
+                        e.v[k] = v;
+                    }
+                }
                 ++k;
                 p = q + 1;
             }

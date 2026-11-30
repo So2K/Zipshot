@@ -16,7 +16,8 @@ namespace {
 
 struct Toast {
     HWND hwnd = nullptr;
-    ImagePtr img;
+    bool isImage = false;
+    ImagePtr unsavedImg;  // Only kept when `path.empty()` (AfterSave=false); otherwise 0 MB retained!
     std::wstring path;
     HDC dc = nullptr;
     HBITMAP bmp = nullptr;
@@ -82,10 +83,12 @@ LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 t->dragging = true;
                 KillTimer(h, kTimerHide);
                 KillTimer(h, kTimerFade);
+                Toast* cur = t;
                 ShowWindow(h, SW_HIDE);  // out of the way of the drop target; the shell shows the thumbnail
-                bool dropped = DragFile(h, t->path);
-                t->dragging = false;
-                if (dropped) {
+                bool dropped = DragFile(h, cur->path);
+                if (!IsWindow(h)) return 0;  // Toast may have been destroyed during nested OLE loop
+                cur->dragging = false;
+                if (dropped || g_toast != cur) {
                     DestroyWindow(h);
                 } else {
                     ShowWindow(h, SW_SHOWNOACTIVATE);
@@ -129,11 +132,19 @@ LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         ReleaseCapture();
         if (!t->armed) return 0;
         t->armed = false;
-        ImagePtr img = t->img;
+        bool isImg = t->isImage;
+        ImagePtr unsaved = t->unsavedImg;
         std::wstring path = t->path;
         DestroyWindow(h);
-        if (img) OpenEditor(img, path);
-        else if (!path.empty()) {
+        if (isImg) {
+            if (unsaved) {
+                OpenEditor(unsaved, path);
+            } else if (!path.empty()) {
+                auto loaded = std::make_shared<Image>();
+                if (LoadImageFile(path, *loaded)) OpenEditor(loaded, path);
+                else ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+        } else if (!path.empty()) {
             if (IsVideoFile(path)) OpenVideoEditor(path);
             else ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
@@ -149,7 +160,7 @@ LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_RBUTTONUP: {
-        bool isVideo = !t->img;
+        bool isVideo = !t->isImage;
         std::wstring path = t->path;
         DestroyWindow(h);
         if (isVideo && !path.empty()) {
@@ -189,11 +200,12 @@ void ShowToast(ImagePtr img, const std::wstring& path, const std::wstring& title
     float ui = MonitorDpi(mon) / 96.0f;
 
     auto* t = new Toast;
-    t->img = img;
+    t->isImage = (img && !img->empty());
+    if (t->isImage && path.empty()) t->unsavedImg = img;
     t->path = path;
     int cap = (int)(26 * ui);
     int tw = 0, th = 0;
-    if (img && !img->empty()) {
+    if (t->isImage) {
         float s = std::min({1.0f, 400 * ui / img->w, 300 * ui / img->h});
         tw = std::max(1, (int)(img->w * s));
         th = std::max(1, (int)(img->h * s));
@@ -215,21 +227,39 @@ void ShowToast(ImagePtr img, const std::wstring& path, const std::wstring& title
     HBRUSH bg = CreateSolidBrush(RGB(30, 30, 34));
     FillRect(t->dc, &all, bg);
     DeleteObject(bg);
-    if (tw) {
-        void* ib = nullptr;
-        HBITMAP ibmp = CreateDib(img->w, img->h, &ib);
-        if (ibmp && ib) {
-            memcpy(ib, img->px.data(), img->px.size() * 4);
-            HDC idc = CreateCompatibleDC(t->dc);
-            HGDIOBJ io = SelectObject(idc, ibmp);
-            SetStretchBltMode(t->dc, HALFTONE);
-            SetBrushOrgEx(t->dc, 0, 0, nullptr);
-            StretchBlt(t->dc, (t->w - tw) / 2, 0, tw, th, idc, 0, 0, img->w, img->h, SRCCOPY);
-            SelectObject(idc, io);
-            DeleteDC(idc);
+    if (tw > 0 && th > 0) {
+        // Downsample directly into `bits` with alpha compositing over RGB(30,30,34) — ZERO full-res GDI DIB allocation!
+        auto* dstBase = (uint32_t*)bits;
+        int ox = (t->w - tw) / 2;
+        for (int dy = 0; dy < th; ++dy) {
+            int sy0 = (int)((int64_t)dy * img->h / th);
+            int sy1 = std::max(sy0 + 1, (int)(((int64_t)(dy + 1) * img->h) / th));
+            sy1 = std::min(sy1, img->h);
+            int stepY = std::max(1, (sy1 - sy0) / 4);
+            uint32_t* dstRow = dstBase + (size_t)dy * t->w + ox;
+            for (int dx = 0; dx < tw; ++dx) {
+                int sx0 = (int)((int64_t)dx * img->w / tw);
+                int sx1 = std::max(sx0 + 1, (int)(((int64_t)(dx + 1) * img->w) / tw));
+                sx1 = std::min(sx1, img->w);
+                int stepX = std::max(1, (sx1 - sx0) / 4);
+                uint64_t sr = 0, sg = 0, sb = 0, cnt = 0;
+                for (int sy = sy0; sy < sy1; sy += stepY) {
+                    const uint32_t* sRow = img->px.data() + (size_t)sy * img->w;
+                    for (int sx = sx0; sx < sx1; sx += stepX) {
+                        uint32_t p = sRow[sx];
+                        uint32_t a = img->alpha ? (p >> 24) : 255u;
+                        uint32_t r = (p >> 16) & 255u, g = (p >> 8) & 255u, b = p & 255u;
+                        sr += (r * a + 30u * (255u - a)) / 255u;
+                        sg += (g * a + 30u * (255u - a)) / 255u;
+                        sb += (b * a + 34u * (255u - a)) / 255u;
+                        ++cnt;
+                    }
+                }
+                if (cnt) dstRow[dx] = 0xFF000000u | ((uint32_t)(sr / cnt) << 16) | ((uint32_t)(sg / cnt) << 8) | (uint32_t)(sb / cnt);
+            }
         }
-        if (ibmp) DeleteObject(ibmp);
     }
+    img.reset();  // Drop caller's reference immediately before window show!
     HFONT f = CreateFontW((int)(-13 * ui), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     HGDIOBJ of = SelectObject(t->dc, f);
     SetBkMode(t->dc, TRANSPARENT);

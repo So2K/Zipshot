@@ -73,6 +73,8 @@ bool ImportShareXSettings(std::wstring& report);         // ShareX configs -> zi
 RECT VirtualScreen();
 Image CaptureRect(RECT r, bool cursor);      // r in virtual-screen pixels
 HBITMAP CreateDib(int w, int h, void** bits); // 32bpp top-down
+void ReleaseCaptureStaging();                 // frees idle D3D11 staging RAM & warm duplications
+void ShutdownCaptureDda();                    // clean D3D11/DXGI teardown before process exit
 std::vector<RECT> VisibleWindowRects();      // z-order, top first
 struct WindowRect { HWND hwnd; RECT rect; };
 std::vector<WindowRect> VisibleWindows();

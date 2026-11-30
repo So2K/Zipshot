@@ -93,6 +93,10 @@ bool IsVideoFile(const std::wstring&) { return false; }
 void OpenVideoEditor(const std::wstring&) { Forbidden(); }
 bool VideoEditorBusy() { return false; }
 void OpenSettingsDialog(SettingsTab) { Forbidden(); }
+bool SettingsDialogTryCaptureKey(unsigned, unsigned) { return false; }
+void SettingsDialogRefresh() {}
+void ReleaseCaptureStaging() {}
+void ShutdownCaptureDda() {}
 namespace updater {
 void CleanupOldExe() { Forbidden(); }
 void Check(bool) { Forbidden(); }

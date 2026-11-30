@@ -131,15 +131,15 @@ bool Spawn(const std::wstring& cmdline, PROCESS_INFORMATION& pi, HANDLE* stdinWr
     HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
     STARTUPINFOW si{sizeof(si)};
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = stdinWrite ? inRead : nul;
-    si.hStdOutput = nul;
-    si.hStdError = log;
+    si.hStdInput = stdinWrite ? inRead : (nul != INVALID_HANDLE_VALUE ? nul : nullptr);
+    si.hStdOutput = nul != INVALID_HANDLE_VALUE ? nul : nullptr;
+    si.hStdError = log != INVALID_HANDLE_VALUE ? log : (nul != INVALID_HANDLE_VALUE ? nul : nullptr);
     std::wstring cmd = cmdline;
     BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
                              nullptr, nullptr, &si, &pi);
     if (inRead) CloseHandle(inRead);
-    CloseHandle(log);
-    CloseHandle(nul);
+    if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
     if (!ok) {
         if (inWrite) CloseHandle(inWrite);
         return false;
@@ -427,6 +427,9 @@ const wchar_t* PanelLabel(PanelBtn b) {
     }
 }
 
+DWORD ElapsedAt(DWORD now);
+DWORD Elapsed();
+
 void SetAudioMode(wasapi_audio::Mode mode) {
     g.audioMode = mode;
     g.audioMuted = false;
@@ -437,7 +440,7 @@ void SetAudioMode(wasapi_audio::Mode mode) {
         if (!g.audioRec || !g.audioRec->Active()) {
             std::wstring wav = g.base + L"a" + std::to_wstring(g.audioSegs.size()) + L".wav";
             g.audioRec = std::make_shared<wasapi_audio::Recorder>();
-            DWORD lead = GetTickCount() - g.segStart;
+            DWORD lead = g.usingGpuNative ? Elapsed() : (GetTickCount() - g.segStart);
             if (g.audioRec->Start(wav, mode, false, lead)) g.audioSegs.push_back(wav);
         } else {
             g.audioRec->SetMuted(false);
@@ -585,6 +588,10 @@ LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (w == kTimerTick) {
+            if (g.active && g.state == RS_Recording && g.usingGpuNative && g.gpuRec && g.gpuRec->Failed()) {
+                RecorderStop();
+                return 0;
+            }
             if (g.state == RS_Countdown) {
                 long left = (long)(g.countdownEnd - GetTickCount());
                 if (left <= 0) {
@@ -763,15 +770,19 @@ bool StartSegment() {
 }
 
 // Asks the current segment (native GPU or ffmpeg) to finish; waited for on stop.
-void EndSegment() {
-    if (g.audioRec) {
-        g.audioRec->Stop();
-        g.audioRec.reset();
-    }
+void EndSegment(bool stoppingAll = false) {
     if (g.usingGpuNative) {
+        if (stoppingAll && g.audioRec) {
+            g.audioRec->Stop();
+            g.audioRec.reset();
+        }
         RecordCursorSample(true);
         g.recordedMs += GetTickCount() - g.segStart;
         return;
+    }
+    if (g.audioRec) {
+        g.audioRec->Stop();
+        g.audioRec.reset();
     }
     if (!g.cur.pi.hProcess) return;
     RecordCursorSample(true);
@@ -871,9 +882,10 @@ bool Finalize(const std::wstring& ffmpeg, const std::vector<std::wstring>& segs,
             std::wstring alist = WriteConcatList(base + L"wavlist.txt", wavParts);
             if (!alist.empty()) {
                 const wchar_t* aenc = cfg.audioCodec == L"opus" ? L"libopus" : cfg.audioCodec == L"mp3" ? L"libmp3lame" : L"aac";
+                // Never pass -shortest here: if audio was enabled mid-recording or ended early, video must never be truncated!
                 ok = RunAndWait(head + L" -f concat -safe 0 -i " + Q(alist) +
                                 L" -map 0:v:0 -map 1:a:0 -c:v copy -c:a " + aenc + L" -b:a " +
-                                std::to_wstring(std::max(cfg.audioBitrate, 128)) + L"k -shortest -movflags +faststart " + Q(out));
+                                std::to_wstring(std::max(cfg.audioBitrate, 128)) + L"k -movflags +faststart " + Q(out));
                 DeleteFileW(alist.c_str());
             }
         }
@@ -984,6 +996,7 @@ void RecorderStart(RECT r, bool gif) {
     g.out = NewOutputPath(gif ? L"gif" : L"mp4");
     g.base = TempDir() + L"zipshot_rec_" + std::to_wstring(GetCurrentProcessId()) + L"_";
     DeleteFileW(LogPath().c_str());
+    ReleaseCaptureStaging();  // Free any warm screenshot duplication before starting recorder!
     BuildVariants(mi.rcMonitor, FindDdaTarget(mi.rcMonitor));
     if (!g.cfg.audio.empty() && !gif) Log(L"recorder: audio source %s (%s %dk)", g.cfg.audio.c_str(), g.cfg.audioCodec.c_str(), g.cfg.audioBitrate);
     g.active = true;
@@ -1004,20 +1017,23 @@ void RecorderPauseResume() {
     if (g.state == RS_Recording) {
         if (g.usingGpuNative && g.gpuRec) {
             g.gpuRec->SetPaused(true);
-            EndSegment();
+            if (g.audioRec) g.audioRec->SetPaused(true);
+            EndSegment(false);
         } else {
-            EndSegment();
+            EndSegment(false);
         }
         g.state = RS_Paused;
         Redraw();
     } else if (g.state == RS_Paused) {
         if (g.usingGpuNative && g.gpuRec) {
             g.gpuRec->SetPaused(false);
-            if (g.audioMode != wasapi_audio::Mode::None) {
+            if (g.audioRec && g.audioRec->Active()) {
+                g.audioRec->SetPaused(false);
+            } else if (g.audioMode != wasapi_audio::Mode::None) {
                 std::wstring wav = g.base + L"a" + std::to_wstring(g.audioSegs.size()) + L".wav";
                 DeleteFileW(wav.c_str());
                 g.audioRec = std::make_shared<wasapi_audio::Recorder>();
-                if (g.audioRec->Start(wav, g.audioMode, g.audioMuted, 0)) g.audioSegs.push_back(wav);
+                if (g.audioRec->Start(wav, g.audioMode, g.audioMuted, g.recordedMs)) g.audioSegs.push_back(wav);
             }
             g.state = RS_Recording;
             g.segStart = GetTickCount();
@@ -1040,7 +1056,8 @@ void RecorderAbort() {
 
 void RecorderStop() {
     if (!g.active) return;
-    if (g.state == RS_Recording) EndSegment();
+    if (g.state == RS_Recording) EndSegment(true);
+    else if (g.audioRec) { g.audioRec->Stop(); g.audioRec.reset(); }
     g.active = false;
     if (g.segs.empty()) g.aborted = true;  // stopped before anything was recorded
     g.busy = true;
@@ -1052,13 +1069,18 @@ void RecorderStop() {
     g.usingGpuNative = false;
     bool gif = g.gif, aborted = g.aborted;
     RecCfg cfg = g.cfg;
-    std::vector<std::wstring> segs = g.segs;
-    std::vector<std::wstring> audioSegs = g.audioSegs;
+    std::vector<std::wstring> segs = std::move(g.segs);
+    g.segs.clear();
+    std::vector<std::wstring> audioSegs = std::move(g.audioSegs);
     g.audioSegs.clear();
     std::wstring out = g.out, ffmpeg = g.ffmpeg, base = g.base;
     auto cursorSamples = std::move(g.cursorSamples);
     const bool cursorLimitReached = g.cursorLimitReached;
-    const int sourceWidth = g.r.right - g.r.left, sourceHeight = g.r.bottom - g.r.top;
+    int sourceWidth = g.r.right - g.r.left, sourceHeight = g.r.bottom - g.r.top;
+    if (usingGpuNative && gpuRec && gpuRec->OutWidth() > 0 && gpuRec->OutHeight() > 0) {
+        sourceWidth = gpuRec->OutWidth();
+        sourceHeight = gpuRec->OutHeight();
+    }
     const double duration = g.recordedMs / 1000.0;
     try {
     std::thread([=, cursorSamples = std::move(cursorSamples)] {

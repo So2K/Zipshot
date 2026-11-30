@@ -13,17 +13,20 @@ bool TryEncodePngFast(const Image& image, std::vector<uint8_t>& output) {
         // No AVX/SSE4 requirement is imposed on the rest of this application.
         std::call_once(initialized, fpng::fpng_init);
         const uint32_t channels = image.alpha ? 4 : 3;
-        std::vector<uint8_t> rgb(image.px.size() * channels);
-        for (size_t i = 0; i < image.px.size(); ++i) {
-            const uint32_t pixel = image.px[i];
-            rgb[i * channels] = (uint8_t)(pixel >> 16);
-            rgb[i * channels + 1] = (uint8_t)(pixel >> 8);
-            rgb[i * channels + 2] = (uint8_t)pixel;
-            if (channels == 4) rgb[i * 4 + 3] = (uint8_t)(pixel >> 24);
-        }
         std::vector<uint8_t> png;
-        if (!fpng::fpng_encode_image_to_memory(rgb.data(), image.w, image.h, channels, png, fpng::FPNG_ENCODE_SLOWER) ||
-            png.size() < 33 || png.size() > MAXDWORD - 29 ||
+        {
+            std::vector<uint8_t> rgb(image.px.size() * channels);
+            for (size_t i = 0; i < image.px.size(); ++i) {
+                const uint32_t pixel = image.px[i];
+                rgb[i * channels] = (uint8_t)(pixel >> 16);
+                rgb[i * channels + 1] = (uint8_t)(pixel >> 8);
+                rgb[i * channels + 2] = (uint8_t)pixel;
+                if (channels == 4) rgb[i * 4 + 3] = (uint8_t)(pixel >> 24);
+            }
+            if (!fpng::fpng_encode_image_to_memory(rgb.data(), image.w, image.h, channels, png, fpng::FPNG_ENCODE_SLOWER))
+                return false;
+        }
+        if (png.size() < 33 || png.size() > MAXDWORD - 29 ||
             std::memcmp(png.data(), "\x89PNG\r\n\x1a\n", 8) ||
             std::memcmp(png.data() + 12, "IHDR", 4)) return false;
         const auto read32 = [&](size_t at) {

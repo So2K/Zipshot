@@ -173,7 +173,7 @@ bool Probe(const std::wstring& ffmpeg,const std::wstring& file,Info& out) {
             if(line=="[STREAM]"){section="stream";stream={};type.clear();continue;}if(line=="[FORMAT]"){section="format";continue;}
             if(line=="[/STREAM]"){if(type=="video"&&!out.width){out.width=stream.width;out.height=stream.height;out.fps=stream.fps;out.duration=stream.duration;out.videoStart=stream.start;out.frames=stream.frames;}else if(type=="audio")++out.audio;continue;}
             auto p=line.find('=');if(p==std::string::npos)continue;std::string key=line.substr(0,p),value=line.substr(p+1);
-            if(section=="stream"){if(key=="codec_type")type=value;else if(key=="width")stream.width=(int)Number(value);else if(key=="height")stream.height=(int)Number(value);else if(key=="r_frame_rate")stream.fps=Rate(value);else if(key=="avg_frame_rate"&&!stream.fps)stream.fps=Rate(value);else if(key=="nb_frames")stream.frames=(uint64_t)Number(value);else if(key=="duration")stream.duration=Number(value);else if(key=="start_time")stream.start=Number(value);}
+            if(section=="stream"){if(key=="codec_type")type=value;else if(key=="width")stream.width=(int)Number(value);else if(key=="height")stream.height=(int)Number(value);else if(key=="r_frame_rate"&&!stream.fps){double r=Rate(value);if(r>0&&r<=240)stream.fps=r;}else if(key=="avg_frame_rate"){double r=Rate(value);if(r>0&&r<=240)stream.fps=r;}else if(key=="nb_frames")stream.frames=(uint64_t)Number(value);else if(key=="duration")stream.duration=Number(value);else if(key=="start_time")stream.start=Number(value);}
             else if(section=="format"){if(key=="duration")formatDuration=Number(value);else if(key=="start_time")out.start=Number(value);}
         }
         if(!out.duration)out.duration=formatDuration;if(out.duration>86400&&out.start>0&&out.duration>out.start)out.duration-=out.start;
@@ -222,7 +222,7 @@ Result SaveTrackPrepared(const std::wstring& original,int width,int height,doubl
         if(!Valid(track))return Error(L"Некорректные данные трека курсора.",L"Invalid cursor track data.");
         const std::string encoded = Encode(track);
         if(encoded.size() > MaxTrackBytes)return Error(L"Трек курсора слишком большой. Исходное видео сохранено.",L"Cursor track is too large. The original video is retained.");
-        std::wstring final=TrackPath(state->source);if(Exists(final))return Error(L"Трек курсора уже существует.",L"Cursor track already exists.");
+        std::wstring final=TrackPath(state->source);
         Workspace work;work.temp=Unique(Parent(state->source),L".json.tmp");
         if(!WriteNew(work.temp,encoded,&work.tempOwned)||!MoveFileExW(work.temp.c_str(),final.c_str(),MOVEFILE_WRITE_THROUGH))return Error(L"Не удалось сохранить трек курсора.",L"Could not save the cursor track.");
         work.published=true;out.state_=std::move(state);return {true,{}};
@@ -284,14 +284,16 @@ Result RenderVerified(const std::wstring& executable,const std::wstring& source,
         }
         std::ostringstream filter;filter.imbue(std::locale::classic());filter<<"sendcmd=f=camera.cmd,crop@camera="<<track.width<<':'<<track.height<<":0:0,scale="<<track.width<<':'<<track.height<<":eval=frame";
         if(!WriteNew(work.dir+L"\\camera.cmd",commands.str(),&work.commandsOwned)||!WriteNew(work.dir+L"\\camera-filter.txt",filter.str(),&work.filterOwned))return Error(L"Не удалось подготовить обработку видео.",L"Could not prepare the video processing files.");
-        work.temp=Unique(Parent(out),L".mp4");Handle reservation(CreateFileW(work.temp.c_str(),0,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));
-        if(!reservation)return Error(L"Не удалось создать выходной файл.",L"Could not create an output file.");
-        work.tempOwned=true;
+        work.temp=Unique(Parent(out),L".mp4");
+        {
+            Handle reservation(CreateFileW(work.temp.c_str(),0,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));
+            if(!reservation)return Error(L"Не удалось создать выходной файл.",L"Could not create an output file.");
+            work.tempOwned=true;
+        }
         auto rendered=Run(ffmpeg,{L"-hide_banner",L"-loglevel",L"error",L"-y",L"-i",source,L"-filter_threads",L"1",L"-filter_script:v",L"camera-filter.txt",L"-map",L"0:v:0",L"-map",L"0:a?",L"-c:v",L"libx264",L"-preset",L"veryfast",L"-crf",L"18",L"-threads",L"4",L"-pix_fmt",(track.width%2||track.height%2)?L"yuv444p":L"yuv420p",L"-fps_mode",L"passthrough",L"-c:a",L"copy",L"-map_metadata",L"0",L"-movflags",L"+faststart",work.temp},work.dir,(DWORD)std::min(86400000.0,std::max(120000.0,before.duration*20000+30000)));
-        reservation.close();
         if(!rendered.ok)return Error(L"FFmpeg не смог обработать видео. Исходник сохранён.",L"FFmpeg could not process the video. The original is unchanged.");
         Info after;if(!Probe(ffmpeg,work.temp,after)||after.width!=before.width||after.height!=before.height||
-            std::abs(after.duration-before.duration)>std::max(.25,3.0/fps)||(before.fps>0&&after.fps>0&&std::abs(after.fps-before.fps)>std::max(.1,before.fps*.02))||(before.frames&&after.frames&&before.frames!=after.frames)||(before.probed&&after.probed&&before.audio!=after.audio))
+            std::abs(after.duration-before.duration)>std::max(.25,3.0/fps)||(before.fps>0&&before.fps<=240&&after.fps>0&&after.fps<=240&&std::abs(after.fps-before.fps)>std::max(.1,before.fps*.02))||(before.frames&&after.frames&&before.frames!=after.frames)||(before.probed&&after.probed&&before.audio!=after.audio))
             return Error(L"Проверка обработанного видео не пройдена. Исходник сохранён.",L"Processed-video validation failed. The original is unchanged.");
         if(!MoveFileExW(work.temp.c_str(),out.c_str(),MOVEFILE_WRITE_THROUGH))return Error(L"Не удалось сохранить новую копию: имя уже занято или папка недоступна.",L"Could not publish the new copy: filename exists or directory is unavailable.");
         work.published=true;return {true,{}};

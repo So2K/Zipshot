@@ -8,8 +8,11 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <memory>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -85,7 +88,10 @@ struct SettingsDlg {
     int hoverTab = -1;
     int hoverCtrl = -1;
     int hoverClear = -1;
-    int recordingHk = -1;  // index into kHkRows currently capturing a key press, or -1
+    std::atomic<int> recordingHk{-1};  // index into kHkRows currently capturing a key press, or -1
+    int scrollY = 0, maxScroll = 0;
+    bool cachedElevatedAutostart = false;
+    std::shared_ptr<std::atomic_bool> alive = std::make_shared<std::atomic_bool>(true);
     std::vector<Ctrl> ctrls;
     RECT iniBtnRect{};
     bool hoverIniBtn = false;
@@ -98,16 +104,28 @@ struct SettingsDlg {
         return {S(8), y, SidebarW() - S(8), y + S(30)};
     }
 
+    void RefreshElevatedAutostartAsync() {
+        auto aliveFlag = alive;
+        std::thread([aliveFlag] {
+            bool on = ElevatedAutostartEnabled();
+            if (!aliveFlag->load()) return;
+            RunOnMain([aliveFlag, on] {
+                if (!aliveFlag->load()) return;
+                SettingsDialogRefresh();
+                (void)on;
+            });
+        }).detach();
+    }
+
     void ClearEdits() {
-        for (auto& c : ctrls) {
-            if (c.edit) {
-                DestroyWindow(c.edit);
-                c.edit = nullptr;
-            }
-        }
+        // Move out first so any synchronous EN_KILLFOCUS during DestroyWindow sees an empty `ctrls`!
+        auto old = std::move(ctrls);
         ctrls.clear();
         hoverCtrl = hoverClear = -1;
-        recordingHk = -1;
+        recordingHk.store(-1);
+        for (auto& c : old) {
+            if (c.edit) DestroyWindow(c.edit);
+        }
     }
 
     static std::wstring ReadIni(const wchar_t* sec, const wchar_t* key, const wchar_t* def) {
@@ -174,7 +192,7 @@ struct SettingsDlg {
         GetClientRect(hwnd, &rc);
         int x0 = SidebarW() + S(22);
         int contentW = std::max(S(360), (int)(rc.right - x0 - S(22)));
-        int y = S(58);
+        int y = S(58) - scrollY;
         int nextId = 1000;
 
         auto addCheck = [&](const wchar_t* sec, const wchar_t* key, bool def, const wchar_t* ru, const wchar_t* en, int customId = 0) {
@@ -201,9 +219,18 @@ struct SettingsDlg {
             c.choices = std::move(labels);
             c.choiceVals = std::move(vals);
             std::wstring cur = sec ? ReadIni(sec, key, def) : def;
-            c.choiceIdx = 0;
+            c.choiceIdx = -1;
             for (size_t i = 0; i < c.choiceVals.size(); ++i)
                 if (_wcsicmp(cur.c_str(), c.choiceVals[i].c_str()) == 0) { c.choiceIdx = (int)i; break; }
+            if (c.choiceIdx < 0) {
+                if (!cur.empty()) {
+                    c.choices.push_back(cur);
+                    c.choiceVals.push_back(cur);
+                    c.choiceIdx = (int)c.choiceVals.size() - 1;
+                } else {
+                    c.choiceIdx = 0;
+                }
+            }
             c.r = {x0, y, x0 + contentW, y + S(28)};
             ctrls.push_back(std::move(c));
             y += S(36);
@@ -261,7 +288,7 @@ struct SettingsDlg {
             addChoice(nullptr, nullptr, IsEnglish() ? L"en" : L"ru", L"Язык интерфейса", L"Interface language",
                       {L"Русский", L"English"}, {L"ru", L"en"}, 201);
             addCheck(nullptr, nullptr, AutostartEnabled(), L"Запускать Zipshot при входе в Windows", L"Run Zipshot at Windows startup", 202);
-            addCheck(nullptr, nullptr, ElevatedAutostartEnabled(), L"Всегда запускать от администратора (без UAC, поверх админ-программ)",
+            addCheck(nullptr, nullptr, cachedElevatedAutostart, L"Всегда запускать от администратора (без UAC, поверх админ-программ)",
                      L"Always run as Administrator at login (no UAC, works over admin apps)", 208);
             addCheck(L"main", L"HighPriority", true, L"Высокий приоритет процесса (High Priority)", L"High process priority (High Priority)", 206);
             addCheck(L"main", L"LowLevelHotkeys", true, L"Перехват хоткеев поверх игр и программ (WH_KEYBOARD_LL)",
@@ -376,6 +403,18 @@ struct SettingsDlg {
             });
             break;
         }
+        int contentHeight = (y + scrollY) - S(58);
+        int viewportH = std::max(S(100), (int)(rc.bottom - S(58) - S(42)));
+        maxScroll = std::max(0, contentHeight - viewportH);
+        if (scrollY > maxScroll) {
+            scrollY = maxScroll;
+        }
+        for (auto& c : ctrls) {
+            if (c.edit) {
+                bool vis = c.r.top >= S(48) && c.r.bottom <= rc.bottom - S(38);
+                ShowWindow(c.edit, vis ? SW_SHOW : SW_HIDE);
+            }
+        }
         iniBtnRect = {S(10), rc.bottom - S(42), SidebarW() - S(10), rc.bottom - S(12)};
         InvalidateRect(hwnd, nullptr, FALSE);
     }
@@ -442,7 +481,9 @@ struct SettingsDlg {
                 DrawTextW(dc, Tr(kTabs[i].ru, kTabs[i].en), -1, &hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         FillC(dc, {x0, S(48), rc.right - S(22), S(49)}, kBorder);
 
-        // Controls
+        // Controls (clipped between header and footer for smooth scrolling)
+        int savedClip = SaveDC(dc);
+        IntersectClipRect(dc, sw, S(50), rc.right, std::max((int)S(51), (int)rc.bottom - S(38)));
         for (int i = 0; i < (int)ctrls.size(); ++i) {
             const Ctrl& c = ctrls[i];
             bool hov = i == hoverCtrl;
@@ -528,6 +569,7 @@ struct SettingsDlg {
                 DrawTextW(dc, L"×", -1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
         }
+        RestoreDC(dc, savedClip);
 
         // Extra helpful footer notes on specific tabs
         SelectObject(dc, font);
@@ -554,6 +596,7 @@ struct SettingsDlg {
     }
 
     ~SettingsDlg() {
+        alive->store(false);
         ClearEdits();
         if (font) DeleteObject(font);
         if (bold) DeleteObject(bold);
@@ -650,6 +693,37 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_SIZE:
         d->BuildTab();
         return 0;
+    case WM_MOUSEWHEEL: {
+        int delta = GET_WHEEL_DELTA_WPARAM(w);
+        int next = std::clamp(d->scrollY - (delta * d->S(48)) / WHEEL_DELTA, 0, d->maxScroll);
+        if (next != d->scrollY) {
+            d->scrollY = next;
+            d->BuildTab();
+        }
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        d->dpi = HIWORD(w);
+        if (d->font) DeleteObject(d->font);
+        if (d->bold) DeleteObject(d->bold);
+        if (d->titleFont) DeleteObject(d->titleFont);
+        LOGFONTW lf{};
+        wcscpy_s(lf.lfFaceName, L"Segoe UI");
+        lf.lfQuality = CLEARTYPE_QUALITY;
+        lf.lfCharSet = DEFAULT_CHARSET;
+        lf.lfHeight = -MulDiv(9, (int)d->dpi, 72);
+        d->font = CreateFontIndirectW(&lf);
+        lf.lfWeight = FW_SEMIBOLD;
+        d->bold = CreateFontIndirectW(&lf);
+        lf.lfHeight = -MulDiv(13, (int)d->dpi, 72);
+        d->titleFont = CreateFontIndirectW(&lf);
+        if (l) {
+            const RECT* nr = (const RECT*)l;
+            SetWindowPos(h, nullptr, nr->left, nr->top, nr->right - nr->left, nr->bottom - nr->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        d->BuildTab();
+        return 0;
+    }
     case WM_MOUSEMOVE: {
         POINT p{(short)LOWORD(l), (short)HIWORD(l)};
         int ht = -1, hc = -1, hcl = -1;
@@ -683,6 +757,7 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (PtInRect(&tr, p)) {
                 if (d->activeTab != kTabs[i].tab) {
                     d->activeTab = kTabs[i].tab;
+                    d->scrollY = 0;
                     d->BuildTab();
                 }
                 return 0;
@@ -708,7 +783,8 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     d->WriteIni(L"main", L"LowLevelHotkeys", c.checked ? L"1" : L"0");
                     ReloadHotkeys();
                 } else if (c.id == 208) {
-                    if (!SetElevatedAutostart(c.checked)) c.checked = !c.checked;
+                    if (SetElevatedAutostart(c.checked)) d->cachedElevatedAutostart = c.checked;
+                    else c.checked = !c.checked;
                     d->BuildTab();
                     return 0;
                 } else if (c.sec && c.key) {
@@ -770,27 +846,49 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 return 0;
             }
             if (c.kind == CK_Hotkey) {
-                d->recordingHk = (d->recordingHk == c.hkIndex) ? -1 : c.hkIndex;
+                int curHk = d->recordingHk.load();
+                d->recordingHk.store((curHk == c.hkIndex) ? -1 : c.hkIndex);
                 InvalidateRect(h, nullptr, FALSE);
                 return 0;
             }
         }
-        if (d->recordingHk >= 0) {
-            d->recordingHk = -1;
+        if (d->recordingHk.load() >= 0) {
+            d->recordingHk.store(-1);
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
     }
+    case WM_ACTIVATE:
+        if (LOWORD(w) == WA_INACTIVE && d->recordingHk.load() >= 0) {
+            d->recordingHk.store(-1);
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        break;
+    case WM_KEYUP:
+    case WM_SYSKEYUP:
+        if (d->recordingHk.load() >= 0 && (UINT)w == VK_SNAPSHOT) {
+            UINT mods = 0;
+            if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+            if (GetKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
+            if (GetKeyState(VK_MENU) & 0x8000) mods |= MOD_ALT;
+            if ((GetKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
+            int idx = d->recordingHk.exchange(-1);
+            if (idx >= 0) {
+                d->SaveHotkey(idx, HotkeyIniText(mods, VK_SNAPSHOT));
+                d->BuildTab();
+            }
+            return 0;
+        }
+        break;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
-        if (d->recordingHk >= 0) {
+        if (d->recordingHk.load() >= 0) {
             UINT vk = (UINT)w;
             if (vk == VK_ESCAPE) {
-                d->recordingHk = -1;
+                d->recordingHk.store(-1);
                 InvalidateRect(h, nullptr, FALSE);
                 return 0;
             }
-            // Ignore bare modifier presses until the actual key arrives.
             if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
                 vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
                 vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
@@ -802,10 +900,11 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (GetKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
             if (GetKeyState(VK_MENU) & 0x8000) mods |= MOD_ALT;
             if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
-            int idx = d->recordingHk;
-            d->recordingHk = -1;
-            d->SaveHotkey(idx, HotkeyIniText(mods, vk));
-            d->BuildTab();
+            int idx = d->recordingHk.exchange(-1);
+            if (idx >= 0) {
+                d->SaveHotkey(idx, HotkeyIniText(mods, vk));
+                d->BuildTab();
+            }
             return 0;
         }
         if (w == VK_ESCAPE) {
@@ -824,9 +923,37 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 }  // namespace
 
+bool SettingsDialogTryCaptureKey(unsigned mods, unsigned vk) {
+    SettingsDlg* d = g_sd;
+    if (!d || !d->hwnd || d->recordingHk.load(std::memory_order_relaxed) < 0) return false;
+    if (GetForegroundWindow() != d->hwnd) return false;
+    if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+        vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+        vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+        vk == VK_LWIN || vk == VK_RWIN) {
+        return false;
+    }
+    int idx = d->recordingHk.exchange(-1);
+    if (idx < 0) return false;
+    auto aliveFlag = d->alive;
+    RunOnMain([aliveFlag, idx, mods, vk] {
+        if (!aliveFlag->load() || !g_sd || !IsWindow(g_sd->hwnd)) return;
+        if (vk != VK_ESCAPE) g_sd->SaveHotkey(idx, HotkeyIniText(mods, vk));
+        g_sd->BuildTab();
+    });
+    return true;
+}
+
+void SettingsDialogRefresh() {
+    if (g_sd && g_sd->hwnd && IsWindow(g_sd->hwnd)) {
+        InvalidateRect(g_sd->hwnd, nullptr, FALSE);
+    }
+}
+
 void OpenSettingsDialog(SettingsTab initialTab) {
     if (g_sd && IsWindow(g_sd->hwnd)) {
         g_sd->activeTab = initialTab;
+        g_sd->scrollY = 0;
         g_sd->BuildTab();
         if (IsIconic(g_sd->hwnd)) ShowWindow(g_sd->hwnd, SW_RESTORE);
         SetForegroundWindow(g_sd->hwnd);
@@ -867,7 +994,7 @@ void OpenSettingsDialog(SettingsTab initialTab) {
 
     RECT wa = mi.rcWork;
     int ww = std::min<int>(g_sd->S(760), (wa.right - wa.left) * 90 / 100);
-    int wh = std::min<int>(g_sd->S(540), (wa.bottom - wa.top) * 90 / 100);
+    int wh = std::min<int>(g_sd->S(610), (wa.bottom - wa.top) * 90 / 100);
     int x = wa.left + ((wa.right - wa.left) - ww) / 2;
     int y = wa.top + ((wa.bottom - wa.top) - wh) / 2;
 
@@ -884,4 +1011,17 @@ void OpenSettingsDialog(SettingsTab initialTab) {
     g_sd->BuildTab();
     ShowWindow(h, SW_SHOW);
     SetForegroundWindow(h);
+    // Query schtasks asynchronously off the UI thread so opening/resizing Settings is instantaneous!
+    auto aliveFlag = g_sd->alive;
+    std::thread([aliveFlag] {
+        bool on = ElevatedAutostartEnabled();
+        if (!aliveFlag->load()) return;
+        RunOnMain([aliveFlag, on] {
+            if (!aliveFlag->load() || !g_sd || !IsWindow(g_sd->hwnd)) return;
+            if (g_sd->cachedElevatedAutostart != on) {
+                g_sd->cachedElevatedAutostart = on;
+                if (g_sd->activeTab == ST_General) g_sd->BuildTab();
+            }
+        });
+    }).detach();
 }

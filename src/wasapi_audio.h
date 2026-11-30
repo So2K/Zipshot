@@ -23,6 +23,7 @@ public:
     // Starts recording into `wavPath`. `leadSilenceMs` optionally prepends silence (e.g. if unmuted mid-segment).
     bool Start(const std::wstring& wavPath, Mode mode, bool startMuted = false, uint32_t leadSilenceMs = 0);
     void SetMuted(bool muted);
+    void SetPaused(bool paused);
     bool Muted() const;
     bool Active() const;
     void Stop();

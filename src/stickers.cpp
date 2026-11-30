@@ -136,6 +136,7 @@ bool LoadAnimation(const std::wstring& path, Anim& out, int maxFrames) {
     ComPtr<IWICMetadataQueryReader> gr;
     if (gif) dec->GetMetadataQueryReader(&gr);
     int W = gif ? MetaInt(gr.Get(), L"/logscrdesc/Width", 0) : 0, H = gif ? MetaInt(gr.Get(), L"/logscrdesc/Height", 0) : 0;
+    if (W > 4096 || H > 4096 || (uint64_t)std::max(0, W) * std::max(0, H) > 16'777'216ull) return false;
     std::vector<uint32_t> canvas, saved;
     for (UINT i = 0; i < n && (int)i < maxFrames; ++i) {
         ComPtr<IWICBitmapFrameDecode> f;
@@ -152,10 +153,17 @@ bool LoadAnimation(const std::wstring& path, Anim& out, int maxFrames) {
             delay = MetaInt(r.Get(), L"/grctlext/Delay", 10) * 10;
             disposal = MetaInt(r.Get(), L"/grctlext/Disposal", 0);
         }
-        if (W <= 0 || H <= 0) W = fw, H = fh;
+        if (W <= 0 || H <= 0) {
+            if (fw > 4096 || fh > 4096 || (uint64_t)fw * fh > 16'777'216ull) break;
+            W = fw; H = fh;
+        }
+        // Cap total animation pixel budget (~256 MB max) so huge GIFs never OOM.
+        if ((uint64_t)W * H * (out.frames.size() + 1) > 64'000'000ull) break;
         if (canvas.empty()) canvas.assign((size_t)W * H, 0);
         if (disposal == 3) saved = canvas;
-        int x0 = std::max(0, left), y0 = std::max(0, top), x1 = std::min(W, left + fw), y1 = std::min(H, top + fh);
+        int x0 = std::max(0, left), y0 = std::max(0, top);
+        int x1 = (int)std::min<int64_t>(W, (int64_t)left + fw);
+        int y1 = (int)std::min<int64_t>(H, (int64_t)top + fh);
         for (int y = y0; y < y1; ++y)
             for (int x = x0; x < x1; ++x) {
                 uint32_t s = px[(size_t)(y - top) * fw + (x - left)], a = s >> 24;
@@ -621,21 +629,43 @@ struct ThumbCache {
         return !queue.empty() || inFlight > 0;
     }
 
-    // Keeps GDI memory bounded: drops the least recently drawn bitmaps (not the ones on screen now).
+    // Keeps GDI memory AND GDI HBITMAP handle count bounded (prevents hitting Windows 10,000 GDI handle quota!).
     void Trim(size_t budget) {
-        if (gdiBytes <= budget) return;
-        std::vector<std::pair<uint64_t, ThumbEntry*>> v;
+        budget = std::min<size_t>(budget, 16u << 20);
+        constexpr size_t kMaxHandles = 280;
         std::lock_guard<std::mutex> lk(mu);
+        size_t liveHandles = 0;
         for (auto& [k, e] : map)
-            if (e->bmp && e->lastUse < useTick) v.push_back({e->lastUse, e.get()});
-        std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first < b.first; });
-        for (auto& [t, e] : v) {
-            if (gdiBytes <= budget * 3 / 4) break;
-            DeleteObject(e->bmp);
-            e->bmp = nullptr;
-            gdiBytes -= e->bytes;
-            e->bytes = 0;
-            e->state = 0;
+            if (e->bmp) ++liveHandles;
+        if (gdiBytes <= budget && liveHandles <= kMaxHandles) return;
+        std::vector<std::pair<uint64_t, std::wstring>> v;
+        for (auto& [k, e] : map)
+            if (e->bmp && e->lastUse < useTick && e->state == 2) v.push_back({e->lastUse, k});
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (auto& [t, key] : v) {
+            if (gdiBytes <= budget * 3 / 4 && liveHandles <= kMaxHandles * 3 / 4) break;
+            auto it = map.find(key);
+            if (it == map.end() || !it->second->bmp) continue;
+            DeleteObject(it->second->bmp);
+            gdiBytes -= it->second->bytes;
+            --liveHandles;
+            map.erase(it);
+        }
+    }
+
+    void ClearWhenClosed() {
+        std::lock_guard<std::mutex> lk(mu);
+        queue.clear();
+        for (auto it = map.begin(); it != map.end();) {
+            if (it->second->state == 1) {  // leave in-flight decode safe, next Clear/Trim collects it
+                ++it;
+                continue;
+            }
+            if (it->second->bmp) {
+                DeleteObject(it->second->bmp);
+                gdiBytes -= it->second->bytes;
+            }
+            it = map.erase(it);
         }
     }
 };
@@ -1538,8 +1568,9 @@ bool PickSticker(HWND owner, POINT at, float ui, std::wstring& path, int& size) 
         SetFocus(p.edit);
     }
     SetTimer(hw, kTimerAnim, 40, nullptr);  // animated thumbnails and the hover tooltip; dies with the window
-    MSG msg;
-    while (!p.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    MSG msg{};
+    int r = 1;
+    while (!p.done && (r = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         // Pinned (stays open for drag and drop from Explorer): a click on another window of ours closes it and is
         // swallowed, so the editor is never re-entered while the picker runs.
         if (p.pinned && msg.hwnd != hw && !IsChild(hw, msg.hwnd) &&
@@ -1551,8 +1582,9 @@ bool PickSticker(HWND owner, POINT at, float ui, std::wstring& path, int& size) 
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    if (!p.done) PostQuitMessage(0);
+    if (!p.done && r == 0) PostQuitMessage((int)msg.wParam);
     Thumbs().notify = nullptr;
+    Thumbs().ClearWhenClosed();
     KillTimer(hw, kTimerAnim);
     SetWindowLongPtrW(hw, GWLP_USERDATA, 0);
     // An active popup gets WM_ACTIVATE(WA_INACTIVE) from DestroyWindow; the off-screen self-test is never active,

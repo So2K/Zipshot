@@ -956,10 +956,14 @@ struct Editor {
         if (!im || im->empty()) return nullptr;
         auto it = gx.shapeImgs.find(im);
         if (it != gx.shapeImgs.end()) return it->second.Get();
+        for (auto w = gx.shapeImgs.begin(); w != gx.shapeImgs.end();) {
+            if (w->first.expired()) w = gx.shapeImgs.erase(w);
+            else ++w;
+        }
         ComPtr<ID2D1Bitmap> b;
         t->CreateBitmap(D2D1::SizeU(im->w, im->h), im->px.data(), im->w * 4,
                         D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), &b);
-        gx.shapeImgs[im] = b;
+        if (b) gx.shapeImgs[im] = b;
         return b.Get();
     }
 
@@ -1141,18 +1145,21 @@ struct Editor {
         if (!img || img->w <= 0 || img->h <= 0 ||
             (uint64_t)img->w * img->h > UINT_MAX / 4 ||
             img->px.size() < (size_t)img->w * img->h) return out;
-        if (!area && !mask && shapes.empty() && !img->alpha && img->px.size() == (size_t)img->w * img->h) {
-            out = *img;
-            // Opaque D2D bitmap uploads ignore source alpha; its output is always255.
-            for (uint32_t& pixel : out.px) pixel |= 0xFF000000u;
-            return out;
-        }
         D2D1_RECT_F c = area ? *area : Crop();
         if (!std::isfinite(c.left) || !std::isfinite(c.top) || !std::isfinite(c.right) || !std::isfinite(c.bottom) ||
             c.right - c.left < 1 || c.bottom - c.top < 1 ||
             (double)(c.right - c.left) > INT_MAX || (double)(c.bottom - c.top) > INT_MAX) return out;
         int w = (int)(c.right - c.left), h = (int)(c.bottom - c.top);
         if (w <= 0 || h <= 0 || (uint64_t)w * h > UINT_MAX / 4) return out;
+        if (!mask && shapes.empty() && !img->alpha && img->px.size() == (size_t)img->w * img->h &&
+            c.left >= 0.f && c.top >= 0.f && c.right <= (float)img->w && c.bottom <= (float)img->h &&
+            c.left == std::floor(c.left) && c.top == std::floor(c.top) &&
+            c.right == std::floor(c.right) && c.bottom == std::floor(c.bottom) &&
+            (int)c.left + w <= img->w && (int)c.top + h <= img->h) {
+            out = img->crop({(LONG)c.left, (LONG)c.top, (LONG)c.left + w, (LONG)c.top + h});
+            for (uint32_t& pixel : out.px) pixel |= 0xFF000000u;
+            return out;
+        }
         ComPtr<IWICImagingFactory> wic;
         if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) return out;
         ComPtr<IWICBitmap> bmp;
@@ -2806,6 +2813,7 @@ struct Editor {
 
     // ---------- history ----------
     void Snapshot() {
+        if (undo.size() >= 64) undo.erase(undo.begin());
         undo.push_back({shapes, img});
         redo.clear();
         dirty = true;
@@ -2893,8 +2901,9 @@ struct Editor {
 
     bool SaveAs() {
         wchar_t file[MAX_PATH] = L"";
-        if (!path.empty()) wcscpy_s(file, PathFindFileNameW(path.c_str()));
-        std::wstring dir = path.substr(0, path.find_last_of(L'\\'));
+        if (!path.empty()) wcsncpy_s(file, PathFindFileNameW(path.c_str()), _TRUNCATE);
+        size_t sep = path.find_last_of(L"\\/");
+        std::wstring dir = sep == std::wstring::npos ? SaveDirRoot() : path.substr(0, sep);
         OPENFILENAMEW ofn{sizeof(ofn)};
         ofn.hwndOwner = hwnd;
         ofn.lpstrFilter = L"PNG\0*.png\0JPEG\0*.jpg\0";
@@ -3074,8 +3083,9 @@ struct Editor {
             return;
         std::wstring def = path.empty() ? NewOutputPath(L"gif") : path.substr(0, path.size() - wcslen(PathFindExtensionW(path.c_str()))) + L".gif";
         wchar_t file[MAX_PATH] = L"";
-        wcscpy_s(file, PathFindFileNameW(def.c_str()));
-        std::wstring dir = def.substr(0, def.find_last_of(L'\\'));
+        wcsncpy_s(file, PathFindFileNameW(def.c_str()), _TRUNCATE);
+        size_t sep = def.find_last_of(L"\\/");
+        std::wstring dir = sep == std::wstring::npos ? SaveDirRoot() : def.substr(0, sep);
         OPENFILENAMEW ofn{sizeof(ofn)};
         ofn.hwndOwner = hwnd;
         ofn.lpstrFilter = L"GIF\0*.gif\0";
@@ -3223,20 +3233,22 @@ struct Editor {
         if (lineLike || IsText(t) || t == T_Step || t == T_Magnify) {
             sep(m);
             item(m, Tr(L"Тень", L"Drop shadow"), o.shadow != 0, [this] { o.shadow = !o.shadow; });
-            item(m, Tr(L"Цвет тени...", L"Drop shadow color..."), false, [this, &b] { PickColor(o.shadowColor, b); });
+            item(m, Tr(L"Цвет тени...", L"Drop shadow color..."), false, [this, b] { PickColor(o.shadowColor, b); });
         }
         if (t == T_CutOut) {
             names(m, Tr(L"Эффект разрыва", L"Cut out effect"),
                   {Tr(L"Без эффекта", L"No effect"), Tr(L"Пила", L"Sawtooth"), Tr(L"Рваные края", L"Torn edges"), Tr(L"Волна", L"Wave")},
                   o.cutType);
             numbers(m, Tr(L"Размер эффекта", L"Cut out effect size"), {3, 5, 8, 10, 15, 20, 30, 50, 75, 100}, o.cutSize);
-            item(m, Tr(L"Цвет фона разрыва...", L"Cut out background color..."), false, [this, &b] { PickColor(o.cutBg, b); });
+            item(m, Tr(L"Цвет фона разрыва...", L"Cut out background color..."), false, [this, b] { PickColor(o.cutBg, b); });
         }
         POINT p = MenuPos(b);
-        int id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, p.x, p.y, 0, hwnd, nullptr);
+        HWND h = hwnd;
+        int id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, p.x, p.y, 0, h, nullptr);
         DestroyMenu(m);
-        if (id <= 0 || id > (int)acts.size()) return;
+        if (!IsWindow(h) || id <= 0 || id > (int)acts.size()) return;
         acts[id - 1]();
+        if (!IsWindow(h)) return;
         o.Save();
         Invalidate();
     }
@@ -3345,8 +3357,8 @@ struct Editor {
         return std::make_shared<Image>(ImgCrop(*img, r));
     }
 
-    void ReplaceDocument(Image result, std::vector<Shape> newShapes) {
-        if (result.empty()) {
+    void ReplaceDocument(Image newImg, std::vector<Shape> newShapes) {
+        if (newImg.empty()) {
             PlayUiSound(S_Error);
             return;
         }
@@ -3354,7 +3366,7 @@ struct Editor {
         shapes = std::move(newShapes);
         for (Shape& s : shapes)
             if (IsFreehand(s.tool)) BuildGeo(s);
-        SetBitmap(std::make_shared<Image>(std::move(result)));
+        SetBitmap(std::make_shared<Image>(std::move(newImg)));
         selected = editingText = -1;
         userZoom = false;  // fit the new size
         if (hwnd) {
@@ -3491,7 +3503,8 @@ struct Editor {
 
     void OpenImageCmd() {
         wchar_t file[MAX_PATH] = L"";
-        std::wstring dir = path.empty() ? SaveDirRoot() : path.substr(0, path.find_last_of(L'\\'));
+        size_t sep = path.find_last_of(L"\\/");
+        std::wstring dir = (path.empty() || sep == std::wstring::npos) ? SaveDirRoot() : path.substr(0, sep);
         OPENFILENAMEW ofn{sizeof(ofn)};
         ofn.hwndOwner = hwnd;
         ofn.lpstrFilter = L"Image files\0*.png;*.jpg;*.jpeg;*.jpe;*.jfif;*.gif;*.bmp;*.tif;*.tiff;*.ico;*.webp;*.heic;*.heif;*.avif;*.jxr;*.wdp;*.dds\0All files\0*.*\0";
@@ -3611,9 +3624,10 @@ struct Editor {
         }
     }
 
-    void ColorButton(const Button& b) {
+    void ColorButton(Button b) {
+        HWND h = hwnd;
         D2D1_COLOR_F* target = b.kind == B_Border ? BorderRef() : b.kind == B_Fill ? FillRef() : &o.highlight;
-        if (!PickColor(*target, b)) return;
+        if (!PickColor(*target, b) || !IsWindow(h)) return;
         o.Save();
         Invalidate();
     }
@@ -3626,7 +3640,8 @@ struct Editor {
         Invalidate();
     }
 
-    void ClickButton(const Button& b) {
+    void ClickButton(Button b) {
+        HWND h = hwnd;
         showTip = false;
         switch (b.kind) {
         case B_Apply: Apply(); return;
@@ -3645,7 +3660,7 @@ struct Editor {
         case B_Image: ImageMenu(b); break;
         default: break;
         }
-        Invalidate();
+        if (IsWindow(h)) Invalidate();
     }
 
     // ---------- mouse ----------
@@ -4277,6 +4292,13 @@ LRESULT CALLBACK EditorProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_LBUTTONUP:
         e->MouseUp();
+        return 0;
+    case WM_CAPTURECHANGED:
+        if ((HWND)l != h) {
+            e->panning = e->moving = e->gripping = e->drawing = e->cropping = e->creatingRegion = false;
+            e->regionDrag = 0;
+            e->dragNode = -1;
+        }
         return 0;
     case WM_RBUTTONUP:
         if (e->region) {  // ShareX: RemoveShapeCancelCapture; with regions kept, a click on nothing captures them

@@ -34,6 +34,7 @@ class Parser {
 public:
     explicit Parser(const std::wstring& text) : s_(text) {}
     bool Parse(J& out) {
+        out = {};
         if (!Value(out, 0)) return false;
         Ws();
         return i_ == s_.size();
@@ -65,6 +66,7 @@ private:
         return -1;
     }
     bool String(std::wstring& out) {
+        out.clear();
         if (i_ >= s_.size() || s_[i_] != L'"') return false;
         ++i_;
         while (i_ < s_.size()) {
@@ -766,9 +768,11 @@ bool ImportShareXSettings(std::wstring& report) {
         note(done, std::wstring(Tr(L"Имена файлов и папка: ", L"File names and folder: ")) + save);
 
         // Per-hotkey task overrides are not modelled: Zipshot has one set of after-capture tasks.
-        for (const J& e : hk[L"Hotkeys"].a)
-            if (e[L"TaskSettings"][L"UseDefaultAfterCaptureJob"].t == J::Bool && !e[L"TaskSettings"][L"UseDefaultAfterCaptureJob"].b)
-                note(skipped, std::wstring(Tr(L"свои задачи хоткея ", L"per-hotkey tasks of ")) + e[L"TaskSettings"][L"Job"].s);
+        if (haveHk) {
+            for (const J& e : hk[L"Hotkeys"].a)
+                if (e[L"TaskSettings"][L"UseDefaultAfterCaptureJob"].t == J::Bool && !e[L"TaskSettings"][L"UseDefaultAfterCaptureJob"].b)
+                    note(skipped, std::wstring(Tr(L"свои задачи хоткея ", L"per-hotkey tasks of ")) + e[L"TaskSettings"][L"Job"].s);
+        }
     }
 
     report += std::wstring(Tr(L"Импортировано:\n", L"Imported:\n")) + done;

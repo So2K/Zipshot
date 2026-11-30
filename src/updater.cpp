@@ -255,6 +255,8 @@ WinHttpHandle OpenSession() {
         WinHttpSetOption(h, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http2, sizeof(http2));
         DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
         WinHttpSetOption(h, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+        DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        WinHttpSetOption(h, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
     }
     return WinHttpHandle(h);
 }
@@ -266,13 +268,34 @@ bool CrackUrl(const std::wstring& url, std::wstring& host, std::wstring& path, I
     uc.dwUrlPathLength = (DWORD)-1;
     uc.dwExtraInfoLength = (DWORD)-1;
     if (!WinHttpCrackUrl(url.c_str(), (DWORD)url.size(), 0, &uc)) return false;
+    if (uc.nScheme != INTERNET_SCHEME_HTTPS) return false;  // Strictly enforce HTTPS-only updates
     host.assign(uc.lpszHostName, uc.dwHostNameLength);
     path.assign(uc.lpszUrlPath, uc.dwUrlPathLength);
     if (uc.dwExtraInfoLength) path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
     if (path.empty()) path = L"/";
     port = uc.nPort;
-    https = uc.nScheme == INTERNET_SCHEME_HTTPS;
+    https = true;
     return !host.empty();
+}
+
+std::wstring SanitizeFileToken(const std::wstring& raw, size_t maxLen = 64) {
+    std::wstring out;
+    for (wchar_t ch : raw) {
+        if ((ch >= L'0' && ch <= L'9') || (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z') ||
+            ch == L'.' || ch == L'_' || ch == L'-') {
+            out += ch;
+            if (out.size() >= maxLen) break;
+        }
+    }
+    // Strip any ".." sequences to prevent path traversal.
+    for (;;) {
+        size_t p = out.find(L"..");
+        if (p == std::wstring::npos) break;
+        out.erase(p, 1);
+    }
+    while (!out.empty() && (out.front() == L'.' || out.front() == L'-')) out.erase(0, 1);
+    while (!out.empty() && out.back() == L'.') out.pop_back();
+    return out;
 }
 
 bool HttpGetText(const std::wstring& url, const wchar_t* accept, DWORD timeoutMs, DWORD& statusCode, std::string& body) {
@@ -414,7 +437,11 @@ bool SwapAndRestart(const std::wstring& newExePath) {
         return false;
     }
     std::wstring args = L"--wait-pid " + std::to_wstring(GetCurrentProcessId());
-    ShellExecuteW(nullptr, L"open", current.c_str(), args.c_str(), ExeDir().c_str(), SW_SHOWNORMAL);
+    HINSTANCE launched = ShellExecuteW(nullptr, L"open", current.c_str(), args.c_str(), ExeDir().c_str(), SW_SHOWNORMAL);
+    if ((INT_PTR)launched <= 32) {
+        MoveFileExW(oldExe.c_str(), current.c_str(), MOVEFILE_REPLACE_EXISTING);
+        return false;
+    }
     return true;
 }
 
@@ -443,6 +470,7 @@ bool ParseLatestReleaseJson(const std::string& jsonUtf8, ReleaseInfo& out) {
     std::wstring tag = Utf8ToWide(tagVal.str);
     while (!tag.empty() && (tag.front() == L'v' || tag.front() == L'V' || tag.front() == L' ')) tag.erase(0, 1);
     while (!tag.empty() && tag.back() == L' ') tag.pop_back();
+    tag = SanitizeFileToken(tag, 48);
     if (tag.empty()) return false;
     out.version = tag;
 
@@ -635,9 +663,11 @@ void DownloadAndInstall() {
 
             wchar_t tmpBuf[MAX_PATH]{};
             GetTempPathW(MAX_PATH, tmpBuf);
-            std::wstring safeName = PathFindFileNameW(info.assetName.c_str());
+            std::wstring safeVer = SanitizeFileToken(info.version, 48);
+            if (safeVer.empty()) safeVer = L"latest";
+            std::wstring safeName = SanitizeFileToken(PathFindFileNameW(info.assetName.c_str()), 96);
             if (safeName.empty()) safeName = L"zipshot-update.exe";
-            std::wstring dest = std::wstring(tmpBuf) + L"zipshot_upd_" + info.version + L"_" + safeName;
+            std::wstring dest = std::wstring(tmpBuf) + L"zipshot_upd_" + safeVer + L"_" + safeName;
             std::wstring part = dest + L".part";
             DeleteFileW(part.c_str());
 
@@ -723,20 +753,19 @@ void DownloadAndInstall() {
                 return;
             }
 
-            // Optional SHA-256 verification if the release publishes SHA256SUMS.txt.
+            // Mandatory SHA-256 verification whenever the release publishes SHA256SUMS.txt.
             if (!info.sha256Url.empty()) {
                 DWORD sumCode = 0;
                 std::string sums;
                 std::string expected;
-                if (HttpGetText(info.sha256Url, L"text/plain", 10000, sumCode, sums) &&
-                    ParseSha256ForAsset(sums, info.assetName, expected)) {
-                    std::string actual;
-                    if (!ComputeFileSha256(dest, actual) || actual != expected) {
-                        DeleteFileW(dest.c_str());
-                        fail(Tr(L"Контрольная сумма SHA-256 обновления не совпала. Установка отменена.",
-                                L"Update SHA-256 checksum mismatch. Installation aborted."));
-                        return;
-                    }
+                std::string actual;
+                if (!HttpGetText(info.sha256Url, L"text/plain", 10000, sumCode, sums) || sumCode != 200 ||
+                    !ParseSha256ForAsset(sums, info.assetName, expected) ||
+                    !ComputeFileSha256(dest, actual) || actual != expected) {
+                    DeleteFileW(dest.c_str());
+                    fail(Tr(L"Проверка контрольной суммы SHA-256 не пройдена. Установка отменена.",
+                            L"Update SHA-256 checksum verification failed. Installation aborted."));
+                    return;
                 }
             }
 

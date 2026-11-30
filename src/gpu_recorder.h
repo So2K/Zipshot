@@ -37,6 +37,8 @@ public:
     bool Stop();  // blocks until MP4 is finalized
     bool Active() const { return active_.load(std::memory_order_relaxed); }
     bool Failed() const { return failed_.load(std::memory_order_relaxed); }
+    int OutWidth() const { return outW_.load(std::memory_order_relaxed); }
+    int OutHeight() const { return outH_.load(std::memory_order_relaxed); }
     std::wstring EncoderName() const;
 
 private:
@@ -46,6 +48,8 @@ private:
     std::atomic_bool paused_{false};
     std::atomic_bool stopReq_{false};
     std::atomic_bool failed_{false};
+    std::atomic_int outW_{0};
+    std::atomic_int outH_{0};
     std::thread worker_;
 };
 

@@ -92,14 +92,14 @@ Image ScaleImage(const Image& src, int w, int h) {
         x0[x] = (int)((long long)x * src.w / w);
         x1[x] = std::max(x0[x] + 1, (int)((long long)(x + 1) * src.w / w));
     }
-    std::vector<uint32_t> acc((size_t)w * 4);
+    std::vector<uint64_t> acc((size_t)w * 4);
     for (int y = 0; y < h; ++y) {
         int y0 = (int)((long long)y * src.h / h), y1 = std::max(y0 + 1, (int)((long long)(y + 1) * src.h / h));
         std::fill(acc.begin(), acc.end(), 0);
         for (int sy = y0; sy < y1; ++sy) {
             const uint32_t* row = &src.px[(size_t)sy * src.w];
             for (int x = 0; x < w; ++x) {
-                uint32_t* a = &acc[(size_t)x * 4];
+                uint64_t* a = &acc[(size_t)x * 4];
                 for (int sx = x0[x]; sx < x1[x]; ++sx) {
                     uint32_t p = row[sx];
                     a[0] += p & 255;
@@ -111,9 +111,10 @@ Image ScaleImage(const Image& src, int w, int h) {
         }
         uint32_t* dst = &out.px[(size_t)y * w];
         for (int x = 0; x < w; ++x) {
-            uint32_t n = (uint32_t)((x1[x] - x0[x]) * (y1 - y0)), half = n / 2;
-            const uint32_t* a = &acc[(size_t)x * 4];
-            dst[x] = (a[0] + half) / n | (a[1] + half) / n << 8 | (a[2] + half) / n << 16 | (a[3] + half) / n << 24;
+            uint64_t n = (uint64_t)(x1[x] - x0[x]) * (uint64_t)(y1 - y0), half = n / 2;
+            const uint64_t* a = &acc[(size_t)x * 4];
+            dst[x] = (uint32_t)((a[0] + half) / n) | (uint32_t)((a[1] + half) / n) << 8 |
+                     (uint32_t)((a[2] + half) / n) << 16 | (uint32_t)((a[3] + half) / n) << 24;
         }
     }
     return out;
@@ -153,23 +154,75 @@ void SaveCombineOptions(const CombineOptions& o) {
 
 // ---------- combine + save ----------
 
+static SIZE ProbeImageFileSize(IWICImagingFactory* f, const std::wstring& path) {
+    ComPtr<IWICBitmapDecoder> dec;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    UINT w = 0, h = 0;
+    if (f && SUCCEEDED(f->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) &&
+        SUCCEEDED(dec->GetFrame(0, &frame)))
+        frame->GetSize(&w, &h);
+    return {(LONG)w, (LONG)h};
+}
+
 static std::atomic_uint g_combineJobs{0};
 bool CombineBusy() { return g_combineJobs.load() != 0; }
 
 void CombineFilesAsync(std::vector<std::wstring> paths, CombineOptions opt, std::function<void(const std::wstring&)> onSaved) {
+    auto jobGuard = std::shared_ptr<void>(nullptr, [](void*) { --g_combineJobs; });
     ++g_combineJobs;
     try {
-    std::thread([paths = std::move(paths), opt, onSaved = std::move(onSaved)] {
+    std::thread([paths = std::move(paths), opt, onSaved = std::move(onSaved), jobGuard] {
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         auto sp = std::make_shared<Image>();
         {
-            std::vector<Image> imgs;
+            ComPtr<IWICImagingFactory> wic;
+            CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
+            std::vector<std::wstring> validPaths;
+            std::vector<SIZE> sizes;
             for (const std::wstring& p : paths) {
-                Image im;
-                if (LoadImageFile(p, im) && !im.empty()) imgs.push_back(std::move(im));
-                else Log(L"combine: cannot load %s", p.c_str());
+                SIZE z = ProbeImageFileSize(wic.Get(), p);
+                if (z.cx > 0 && z.cy > 0) {
+                    validPaths.push_back(p);
+                    sizes.push_back(z);
+                } else {
+                    Log(L"combine: cannot load %s", p.c_str());
+                }
             }
-            if (imgs.size() >= 2) *sp = CombineImages(imgs, opt.horizontal, opt.alignment, opt.space, opt.wrapAfter, opt.autoFill);
+            if (validPaths.size() >= 2) {
+                SIZE c{};
+                std::vector<RECT> rects = CombineLayout(sizes, opt.horizontal, opt.alignment, std::max(0, opt.space), opt.wrapAfter, c);
+                if (c.cx > 0 && c.cy > 0 && (long long)c.cx * c.cy <= 200'000'000) {
+                    sp->w = c.cx;
+                    sp->h = c.cy;
+                    sp->px.assign((size_t)sp->w * sp->h, 0);
+                    int decoded = 0;
+                    for (size_t i = 0; i < validPaths.size(); ++i) {
+                        Image im;
+                        if (!LoadImageFile(validPaths[i], im) || im.empty()) continue;
+                        if (decoded == 0 && opt.autoFill) {
+                            uint32_t bg = im.px[(size_t)(im.h - 1) * im.w + im.w - 1];
+                            if (!im.alpha) bg |= 0xFF000000u;
+                            if (bg != 0) std::fill(sp->px.begin(), sp->px.end(), bg);
+                        }
+                        ++decoded;
+                        int bw = std::min<int>(im.w, sp->w - rects[i].left);
+                        int bh = std::min<int>(im.h, sp->h - rects[i].top);
+                        for (int y = 0; y < bh; ++y) {
+                            auto* dst = &sp->px[(size_t)(rects[i].top + y) * sp->w + rects[i].left];
+                            const auto* src = &im.px[(size_t)y * im.w];
+                            if (im.alpha) memcpy(dst, src, (size_t)bw * 4);
+                            else for (int x = 0; x < bw; ++x) dst[x] = src[x] | 0xFF000000u;
+                        }
+                    }
+                    if (decoded < 2) {
+                        *sp = {};
+                    } else {
+                        sp->alpha = std::any_of(sp->px.begin(), sp->px.end(), [](uint32_t p) { return (p >> 24) != 255; });
+                    }
+                } else if (c.cx > 0 && c.cy > 0) {
+                    Log(L"combine: canvas %dx%d too large", (int)c.cx, (int)c.cy);
+                }
+            }
         }
         std::wstring path;
         bool ok = false;
@@ -178,8 +231,7 @@ void CombineFilesAsync(std::vector<std::wstring> paths, CombineOptions opt, std:
             ok = SaveImageAuto(*sp, path);
         }
         if (SUCCEEDED(hr)) CoUninitialize();
-        RunOnMain([sp, path, ok, onSaved] {
-            --g_combineJobs;
+        RunOnMain([sp, path, ok, onSaved, jobGuard] {
             if (!ok) {
                 PlayUiSound(S_Error);
                 MessageBoxW(g_main, Tr(L"Не удалось объединить изображения.", L"Could not combine the images."), L"Zipshot",
@@ -195,7 +247,6 @@ void CombineFilesAsync(std::vector<std::wstring> paths, CombineOptions opt, std:
         });
     }).detach();
     } catch (...) {
-        --g_combineJobs;
         PlayUiSound(S_Error);
     }
 }
@@ -216,6 +267,7 @@ constexpr UINT WM_LOADED = WM_APP + 1;
 
 struct Loaded {  // written by the loader thread, read once on WM_LOADED
     std::mutex mu;
+    HWND notify = nullptr;
     bool done = false;
     std::atomic<bool> cancel{false};
     std::vector<Image> thumbs;
@@ -570,8 +622,9 @@ SIZE ImageFileSize(IWICImagingFactory* f, const std::wstring& path) {
 }
 
 // Loads downscaled copies with one common factor so the preview keeps the real proportions.
-void LoaderProc(std::shared_ptr<Loaded> s, std::vector<std::wstring> paths, HWND notify) {
+void LoaderProc(std::shared_ptr<Loaded> s, std::vector<std::wstring> paths) {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    HWND target = nullptr;
     {
         ComPtr<IWICImagingFactory> f;
         CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f));
@@ -596,9 +649,10 @@ void LoaderProc(std::shared_ptr<Loaded> s, std::vector<std::wstring> paths, HWND
         s->full = std::move(full);
         s->k = k;
         s->done = true;
+        target = s->notify;
     }
     if (SUCCEEDED(hr)) CoUninitialize();
-    PostMessageW(notify, WM_LOADED, 0, 0);
+    if (target) PostMessageW(target, WM_LOADED, 0, 0);
 }
 
 SIZE WindowSize(UINT dpi) {
@@ -764,7 +818,8 @@ bool ShowCombineDialog(HWND owner, std::vector<std::wstring>& paths, CombineOpti
     DwmSetWindowAttribute(h, 20, &dark, sizeof(dark));  // DWMWA_USE_IMMERSIVE_DARK_MODE
     Rebuild(d);
     d.src = std::make_shared<Loaded>();
-    std::thread(LoaderProc, d.src, d.paths, h).detach();
+    d.src->notify = h;
+    std::thread(LoaderProc, d.src, d.paths).detach();
 
     if (owner) EnableWindow(owner, FALSE);
     ShowWindow(h, SW_SHOW);
@@ -779,7 +834,11 @@ bool ShowCombineDialog(HWND owner, std::vector<std::wstring>& paths, CombineOpti
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
-    d.src->cancel = true;
+    {
+        std::lock_guard<std::mutex> lk(d.src->mu);
+        d.src->notify = nullptr;
+        d.src->cancel = true;
+    }
     if (owner) EnableWindow(owner, TRUE);
     if (IsWindow(h)) {
         SetWindowLongPtrW(h, GWLP_USERDATA, 0);

@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <future>
 #include <mutex>
 #include <thread>
 
@@ -43,12 +44,6 @@ const Job kJobs[] = {
     {C_Gif, L"Gif", true, MOD_CONTROL | MOD_SHIFT, L"Старт/стоп записи экрана (GIF)", L"Start/Stop screen recording (GIF)"},
 };
 
-struct Bound { int cmd; UINT mods, vk; bool ok; const Job* job; };
-std::vector<Bound> g_bound;  // RegisterHotKey id = index + 1
-HHOOK g_llHook = nullptr;
-DWORD g_lastHkTick = 0;
-int g_lastHkCmd = 0;
-
 UINT g_taskbarCreated;
 constexpr UINT_PTR kTrayClickTimer = 7;
 constexpr UINT_PTR kQuitAfterSaveTimer = 8;
@@ -62,39 +57,124 @@ bool g_testMode = false;
 std::atomic_uint g_stillJobs{0};
 uint64_t g_clipboardCaptureEpoch = 0;  // UI-thread capture ordering, not a global clipboard monitor.
 
+struct Bound { int cmd; UINT mods, vk; bool ok; const Job* job; };
+std::vector<Bound> g_bound;  // RegisterHotKey id = index + 1
+DWORD g_lastHkTick = 0;
+int g_lastHkCmd = 0;
+
+// Dedicated WH_KEYBOARD_LL background thread: completely immune to UI-thread stalls & silent win32k eviction!
+struct LlBinding { size_t id; UINT mods, vk; };
+std::mutex g_llMu;
+std::vector<LlBinding> g_llBindings;
+std::thread g_llThread;
+std::atomic<DWORD> g_llThreadId{0};
+std::atomic_bool g_llActive{false};
+HHOOK g_llHookHandle = nullptr;
+bool g_llKeyDown[256]{};
+
+UINT ReadAsyncMods() {
+    UINT mods = 0;
+    if (GetAsyncKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+    if (GetAsyncKeyState(VK_MENU) & 0x8000) mods |= MOD_ALT;
+    if (GetAsyncKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
+    if ((GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
+    return mods;
+}
+
 LRESULT CALLBACK LowLevelKeyProc(int code, WPARAM wp, LPARAM lp) {
-    if (code == HC_ACTION && (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) && !g_quitAfterSave && g_main) {
+    if (code == HC_ACTION && !g_quitAfterSave && g_main) {
         const auto* kb = (const KBDLLHOOKSTRUCT*)lp;
-        if (kb && !(kb->flags & LLKHF_INJECTED)) {
-            // Don't swallow keys while the user is typing/rebinding inside a Zipshot window (e.g. Settings dialog).
-            DWORD fgPid = 0;
-            HWND fg = GetForegroundWindow();
-            if (fg) GetWindowThreadProcessId(fg, &fgPid);
-            if (fgPid != GetCurrentProcessId()) {
-                UINT mods = 0;
-                if (GetAsyncKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
-                if (GetAsyncKeyState(VK_MENU) & 0x8000) mods |= MOD_ALT;
-                if (GetAsyncKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
-                if ((GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
-                for (size_t i = 0; i < g_bound.size(); ++i) {
-                    if (g_bound[i].vk == kb->vkCode && g_bound[i].mods == mods) {
-                        PostMessageW(g_main, WM_HOTKEY, (WPARAM)(i + 1), 0);
-                        return 1;  // Swallow key so games/admin apps don't intercept or eat it
+        if (kb && !(kb->flags & LLKHF_INJECTED) && kb->vkCode < 256) {
+            const UINT vk = kb->vkCode;
+            const bool isDown = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+            const bool isUp = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
+            // Some keyboards only emit key-up for PrintScreen (VK_SNAPSHOT); handle both cleanly without auto-repeat!
+            bool trigger = false;
+            if (isDown) {
+                if (!g_llKeyDown[vk]) {
+                    g_llKeyDown[vk] = true;
+                    trigger = true;
+                }
+            } else if (isUp) {
+                if (vk == VK_SNAPSHOT && !g_llKeyDown[vk]) trigger = true;
+                g_llKeyDown[vk] = false;
+            }
+            if (trigger) {
+                UINT mods = ReadAsyncMods();
+                // Allow Settings dialog interactive hotkey capture (catches PrintScreen & Win+... before Explorer!).
+                if (SettingsDialogTryCaptureKey(mods, vk)) return 1;
+
+                DWORD fgPid = 0;
+                HWND fg = GetForegroundWindow();
+                if (fg) GetWindowThreadProcessId(fg, &fgPid);
+                if (fgPid != GetCurrentProcessId()) {
+                    std::lock_guard<std::mutex> lk(g_llMu);
+                    for (const LlBinding& b : g_llBindings) {
+                        if (b.vk == vk && b.mods == mods) {
+                            PostMessageW(g_main, WM_HOTKEY, (WPARAM)b.id, 0);
+                            return 1;
+                        }
                     }
                 }
             }
         }
     }
-    return CallNextHookEx(g_llHook, code, wp, lp);
+    return CallNextHookEx(g_llHookHandle, code, wp, lp);
 }
 
-void UpdateLowLevelHook() {
+void StopLowLevelHook() {
+    DWORD tid = g_llThreadId.exchange(0);
+    if (tid) PostThreadMessageW(tid, WM_QUIT, 0, 0);
+    if (g_llThread.joinable()) g_llThread.join();
+    g_llActive.store(false);
+}
+
+void UpdateLowLevelHook(bool forceRestart = false) {
+    {
+        std::lock_guard<std::mutex> lk(g_llMu);
+        g_llBindings.clear();
+        for (size_t i = 0; i < g_bound.size(); ++i)
+            g_llBindings.push_back({i + 1, g_bound[i].mods, g_bound[i].vk});
+    }
     bool want = !g_testMode && GetSettingBool(L"LowLevelHotkeys", true) && !g_bound.empty();
-    if (want && !g_llHook) {
-        g_llHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyProc, g_inst, 0);
-    } else if (!want && g_llHook) {
-        UnhookWindowsHookEx(g_llHook);
-        g_llHook = nullptr;
+    if (!want) {
+        StopLowLevelHook();
+        return;
+    }
+    if (forceRestart) StopLowLevelHook();
+    if (g_llActive.load()) return;
+    StopLowLevelHook();
+
+    std::promise<bool> ready;
+    auto fut = ready.get_future();
+    try {
+        g_llThread = std::thread([r = std::move(ready)]() mutable {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            MSG msg{};
+            PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);  // Ensure message queue exists
+            memset(g_llKeyDown, 0, sizeof(g_llKeyDown));
+            g_llHookHandle = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyProc, g_inst, 0);
+            if (!g_llHookHandle) {
+                r.set_value(false);
+                return;
+            }
+            g_llThreadId.store(GetCurrentThreadId());
+            g_llActive.store(true);
+            r.set_value(true);
+            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            UnhookWindowsHookEx(g_llHookHandle);
+            g_llHookHandle = nullptr;
+            g_llActive.store(false);
+            g_llThreadId.store(0);
+        });
+        if (!fut.get()) {
+            if (g_llThread.joinable()) g_llThread.join();
+        }
+    } catch (...) {
+        g_llActive.store(false);
     }
 }
 
@@ -104,7 +184,13 @@ bool RunHiddenExitCode(const std::wstring& cmdline, DWORD& outCode) {
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
         return false;
-    WaitForSingleObject(pi.hProcess, 8000);
+    DWORD w = WaitForSingleObject(pi.hProcess, 8000);
+    if (w != WAIT_OBJECT_0) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        return false;
+    }
     outCode = 1;
     GetExitCodeProcess(pi.hProcess, &outCode);
     CloseHandle(pi.hProcess);
@@ -179,14 +265,13 @@ void FinishStill(Image img, std::wstring path, const wchar_t* title) {
     ++g_stillJobs;
     try {
       std::thread([sp, path, t, toast, editor, save, prepareAlpha, clipboardEpoch, clipboardSequence]() mutable {
+        auto jobGuard = std::shared_ptr<void>(nullptr, [](void*) { --g_stillJobs; });
         const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         bool ok = false;
         try {
             PreparedPngPtr prepared;
             if (prepareAlpha) prepared = PreparePng(sp);
             if (prepareAlpha && prepared) {
-                // Only the small native clipboard transaction runs on the UI thread.
-                // A newer capture or manual copy made while encoding wins over this task.
                 RunOnMain([prepared, clipboardEpoch, clipboardSequence] {
                     CopyPreparedImageToClipboard(prepared, [clipboardEpoch, clipboardSequence] {
                         return g_clipboardCaptureEpoch == clipboardEpoch &&
@@ -198,11 +283,15 @@ void FinishStill(Image img, std::wstring path, const wchar_t* title) {
             else ok = !save || (prepared ? SavePreparedImageAuto(prepared, path) : SaveImageAuto(*sp, path));
         } catch (...) { ok = false; }
         if (SUCCEEDED(com)) CoUninitialize();
-        RunOnMain([sp, path, t, ok, toast, editor, save] {
-            --g_stillJobs;
+        // Release 33..66 MB raw pixel buffer immediately if neither Editor nor unsaved Toast needs it!
+        ImagePtr uiImg = (editor || toast) ? sp : nullptr;
+        sp.reset();
+        RunOnMain([jobGuard, uiImg, path, t, ok, toast, editor, save] {
             if (!ok) {
-                PlayUiSound(S_Error);
-                MessageBoxW(nullptr, (Tr(L"Не удалось сохранить ", L"Could not save ") + path).c_str(), L"Zipshot", MB_ICONERROR);
+                if (!g_quitAfterSave) {
+                    PlayUiSound(S_Error);
+                    MessageBoxW(nullptr, (Tr(L"Не удалось сохранить ", L"Could not save ") + path).c_str(), L"Zipshot", MB_ICONERROR);
+                }
                 return;
             }
             if (save) {
@@ -212,8 +301,10 @@ void FinishStill(Image img, std::wstring path, const wchar_t* title) {
                 if (!g_testMode) MainWindowNotifyCapture(path);
             }
             if (g_testMode) PostQuitMessage(0);
-            else if (editor) OpenEditor(sp, save ? path : L"");
-            else if (toast) ShowToast(sp, save ? path : L"", t);
+            else if (!g_quitAfterSave) {
+                if (editor) OpenEditor(uiImg, save ? path : L"");
+                else if (toast) ShowToast(uiImg, save ? path : L"", t);
+            }
         });
       }).detach();
     } catch (...) {
@@ -337,10 +428,20 @@ void RegisterHotkeys() {
         }
     }
     UpdateLowLevelHook();
-    // If WH_KEYBOARD_LL is active, hotkeys still work even when RegisterHotKey was taken by another app.
-    if (g_llHook) {
-        for (Bound& b : g_bound) b.ok = true;
+    // If WH_KEYBOARD_LL is active, hotkeys still work even when RegisterHotKey was taken by another app
+    // (unless two Zipshot jobs themselves share the exact same combo).
+    if (g_llActive.load()) {
         g_failedHotkeys.clear();
+        for (size_t i = 0; i < g_bound.size(); ++i) {
+            bool dupCombo = false;
+            for (size_t j = 0; j < i; ++j)
+                if (g_bound[j].mods == g_bound[i].mods && g_bound[j].vk == g_bound[i].vk) { dupCombo = true; break; }
+            g_bound[i].ok = !dupCombo;
+            if (!g_bound[i].ok) {
+                if (!g_failedHotkeys.empty()) g_failedHotkeys += L", ";
+                g_failedHotkeys += HotkeyDisplayText(g_bound[i].mods, g_bound[i].vk);
+            }
+        }
     }
 }
 
@@ -426,6 +527,7 @@ void Run(int cmd) {
         RestartAsAdmin();
         break;
     case C_Rehook:
+        UpdateLowLevelHook(true);
         RegisterHotkeys();
         if (g_failedHotkeys.empty()) Balloon(Tr(L"Все хоткеи активны", L"All hotkeys are active"), NIIF_INFO);
         else Balloon(Tr(L"Заняты: ", L"Taken: ") + g_failedHotkeys);
@@ -654,8 +756,11 @@ LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (s.rfind(L"--edit ", 0) == 0) {
             std::wstring file = s.substr(7);
             RunOnMain([file] {
-                auto img = std::make_shared<Image>();
-                if (LoadImageFile(file, *img)) OpenEditor(img, file);
+                if (IsVideoFile(file)) OpenVideoEditor(file);
+                else {
+                    auto img = std::make_shared<Image>();
+                    if (LoadImageFile(file, *img)) OpenEditor(img, file);
+                }
             });
         } else if (int c = ParseCmd(s)) {
             RunOnMain([c] { Run(c); });  // return from SendMessage first
@@ -663,8 +768,9 @@ LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return TRUE;
     }
     case WM_DESTROY:
-        if (g_llHook) { UnhookWindowsHookEx(g_llHook); g_llHook = nullptr; }
+        StopLowLevelHook();
         if (RecorderActive()) RecorderStop();
+        ShutdownCaptureDda();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         PostQuitMessage(0);
         return 0;
@@ -884,13 +990,14 @@ bool SetElevatedAutostart(bool on) {
 }
 
 void RunOnMain(std::function<void()> fn) {
-    PostMessageW(g_main, WM_RUN, 0, (LPARAM) new std::function<void()>(std::move(fn)));
+    auto* heapFn = new std::function<void()>(std::move(fn));
+    if (!g_main || !PostMessageW(g_main, WM_RUN, 0, (LPARAM)heapFn)) {
+        delete heapFn;
+    }
 }
 
 void TrimMemory() {
-    // Image, thumbnail and GPU buffers are released by their owners. Forcing the
-    // entire process out of RAM here only causes page faults on the next action;
-    // let Windows reclaim resident pages when there is actual memory pressure.
+    ReleaseCaptureStaging();
 }
 
 std::wstring ExeDir() {
@@ -910,8 +1017,14 @@ void Log(const wchar_t* fmt, ...) {
     std::lock_guard<std::mutex> lk(logMu);
     wchar_t tmp[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
+    std::wstring logPath = std::wstring(tmp) + L"zipshot.log";
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (GetFileAttributesExW(logPath.c_str(), GetFileExInfoStandard, &fa) &&
+        (fa.nFileSizeHigh > 0 || fa.nFileSizeLow > 2 * 1024 * 1024)) {
+        MoveFileExW(logPath.c_str(), (logPath + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
     FILE* f = nullptr;
-    if (_wfopen_s(&f, (std::wstring(tmp) + L"zipshot.log").c_str(), L"a, ccs=UTF-8") == 0 && f) {
+    if (_wfopen_s(&f, logPath.c_str(), L"a, ccs=UTF-8") == 0 && f) {
         SYSTEMTIME st;
         GetLocalTime(&st);
         fwprintf(f, L"%02d:%02d:%02d.%03d %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, buf);
@@ -924,19 +1037,23 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    std::wstring arg1 = argc > 1 ? argv[1] : L"";
+    int argIdx = 1;
+    std::wstring arg1 = argc > argIdx ? argv[argIdx] : L"";
     bool test = arg1.rfind(L"--test-", 0) == 0;
+    bool fromUpdater = false;
 
-    // Self-update handoff: wait briefly for the previous process to exit before taking the singleton mutex.
-    if (arg1 == L"--wait-pid" && argc > 2) {
-        DWORD oldPid = (DWORD)_wtol(argv[2]);
+    // Self-update handoff: wait up to 30s for the previous process to finish saving/encoding before taking singleton.
+    if (arg1 == L"--wait-pid" && argc > argIdx + 1) {
+        fromUpdater = true;
+        DWORD oldPid = (DWORD)_wtol(argv[argIdx + 1]);
         if (oldPid && oldPid != GetCurrentProcessId()) {
             if (HANDLE hp = OpenProcess(SYNCHRONIZE, FALSE, oldPid)) {
-                WaitForSingleObject(hp, 5000);
+                WaitForSingleObject(hp, 30000);
                 CloseHandle(hp);
             }
         }
-        arg1 = argc > 3 ? argv[3] : L"";
+        argIdx += 2;
+        arg1 = argc > argIdx ? argv[argIdx] : L"";
     }
     if (!test) {
         if (arg1 == L"--enable-elevated-autostart" || arg1 == L"--disable-elevated-autostart") {
@@ -959,7 +1076,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
             HWND other = FindWindowW(kMainClass, nullptr);
             // If an elevated Zipshot is launched (or --takeover requested), cleanly hand off from the old instance
             // instead of silently exiting and leaving the non-admin Zipshot running!
-            bool shouldTakeover = (arg1 == L"--takeover") || (IsProcessElevated() && arg1.empty());
+            bool shouldTakeover = fromUpdater || (arg1 == L"--takeover") || (IsProcessElevated() && arg1.empty());
             if (shouldTakeover && other) {
                 DWORD otherPid = 0;
                 GetWindowThreadProcessId(other, &otherPid);
@@ -977,7 +1094,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
                         CloseHandle(hp);
                     }
                 }
-                if (arg1 == L"--takeover" || !otherElevated) {
+                if (fromUpdater || arg1 == L"--takeover" || !otherElevated) {
                     std::wstring quitMsg = L"--quit";
                     COPYDATASTRUCT cd{0, (DWORD)(quitMsg.size() * sizeof(wchar_t)), quitMsg.data()};
                     DWORD_PTR res = 0;
@@ -999,7 +1116,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
             // Forward the command to the running instance.
             if (other) {
                 std::wstring msg = arg1;
-                if (arg1 == L"--edit" && argc > 2) msg += L" " + std::wstring(argv[2]);
+                if (arg1 == L"--edit" && argc > argIdx + 1) msg += L" " + std::wstring(argv[argIdx + 1]);
                 if (!msg.empty() && msg != L"--takeover") {
                     COPYDATASTRUCT cd{0, (DWORD)(msg.size() * sizeof(wchar_t)), msg.data()};
                     AllowSetForegroundWindow(ASFW_ANY);
@@ -1056,26 +1173,27 @@ acquired_singleton:
     if (!g_failedHotkeys.empty()) Balloon(BusyHotkeysText());
     else if (imported) Balloon(Tr(L"Настройки ShareX импортированы в zipshot.ini", L"ShareX settings imported into zipshot.ini"), NIIF_INFO);
     if (imported) Log(L"%s", importReport.substr(0, 1800).c_str());
-    if (arg1 == L"--edit" && argc > 2) {
-        std::wstring file = argv[2];
+    if (arg1 == L"--edit" && argc > argIdx + 1) {
+        std::wstring file = argv[argIdx + 1];
         RunOnMain([file] {
-            auto img = std::make_shared<Image>();
-            if (LoadImageFile(file, *img)) OpenEditor(img, file);
+            if (IsVideoFile(file)) OpenVideoEditor(file);
+            else {
+                auto img = std::make_shared<Image>();
+                if (LoadImageFile(file, *img)) OpenEditor(img, file);
+            }
         });
     } else if (int c = ParseCmd(arg1)) {
-        std::wstring ready = c == C_ShowMain && argc > 3 && std::wstring(argv[2]) == L"--ready-file" ? argv[3] : L"";
+        std::wstring ready = c == C_ShowMain && argc > argIdx + 2 && std::wstring(argv[argIdx + 1]) == L"--ready-file"
+                                 ? argv[argIdx + 2]
+                                 : L"";
         RunOnMain([c, ready] {
             Run(c);
             if (!ready.empty() && !MainWindowWriteReady(ready)) Log(L"main window readiness report failed");
         });
     }
     LocalFree(argv);
-    // Warm up the GPU capture path so the first hotkey is as fast as the rest.
-    RunOnMain([] {
-        CaptureRect({0, 0, 1, 1}, false);
-        TrimMemory();
-    });
-    // Silent background update check 4s after startup (FluxTube-style), never blocks launch.
+    //Silent background update check 4s after startup (FluxTube-style), never blocks launch.
+    // (No startup CaptureRect(1x1) so 0 MB of D3D11 staging textures are allocated until the first actual capture!)
     if (GetSettingBool(L"AutoUpdate", true)) SetTimer(g_main, kUpdateCheckTimer, 4000, nullptr);
     int rc = MessageLoop();
     if (mutex) CloseHandle(mutex);

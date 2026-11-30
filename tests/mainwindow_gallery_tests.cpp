@@ -216,6 +216,8 @@ bool IsVideoFile(const std::wstring&) { return false; }
 void OpenVideoEditor(const std::wstring&) { ++test::forbiddenCalls; }
 bool VideoEditorBusy() { return false; }
 void OpenSettingsDialog(SettingsTab) { ++test::forbiddenCalls; }
+bool SettingsDialogTryCaptureKey(unsigned, unsigned) { return false; }
+void SettingsDialogRefresh() {}
 namespace updater {
 bool Checking() { return false; }
 bool Downloading() { return false; }

@@ -16,6 +16,7 @@ struct Overlay {
     int W = 0, H = 0;
     HDC dcOrig = nullptr, dcDim = nullptr, dcBack = nullptr;
     HBITMAP bmOrig = nullptr, bmDim = nullptr, bmBack = nullptr;
+    const uint32_t* origBits = nullptr;
     HGDIOBJ oldOrig = nullptr, oldDim = nullptr, oldBack = nullptr;
     HFONT font = nullptr;
     std::vector<RECT> wins;  // client coords
@@ -40,6 +41,7 @@ struct Overlay {
         bmDim = CreateDib(W, H, &bd);
         bmBack = CreateDib(W, H, &bb);
         if (!bmOrig || !bmDim || !bmBack) { ReleaseDC(nullptr, sdc); return false; }
+        origBits = (const uint32_t*)bo;
         memcpy(bo, screen.px.data(), screen.px.size() * 4);
         const uint32_t* s = screen.px.data();
         uint32_t* d = (uint32_t*)bd;
@@ -156,11 +158,24 @@ struct Overlay {
             swprintf_s(buf, L"%d × %d", r.right - r.left, r.bottom - r.top);
             Text(dcBack, buf, LabelRect(r));
         }
-        // Magnifier
+        // Magnifier (rendered from bounds-checked origBits: zero GetPixel syscalls, clean at monitor borders)
         RECT m = MagRect();
         int half = kMagCells / 2;
-        SetStretchBltMode(dcBack, COLORONCOLOR);
-        StretchBlt(dcBack, m.left, m.top, kMagSize, kMagSize, dcOrig, cur.x - half, cur.y - half, kMagCells, kMagCells, SRCCOPY);
+        for (int cy = 0; cy < kMagCells; ++cy) {
+            int sy = cur.y - half + cy;
+            for (int cx = 0; cx < kMagCells; ++cx) {
+                int sx = cur.x - half + cx;
+                COLORREF col = RGB(24, 24, 28);
+                if (origBits && sx >= 0 && sy >= 0 && sx < W && sy < H) {
+                    uint32_t bgra = origBits[(size_t)sy * W + sx];
+                    col = RGB((bgra >> 16) & 255, (bgra >> 8) & 255, bgra & 255);
+                }
+                RECT cell{m.left + cx * kMagCell, m.top + cy * kMagCell,
+                          m.left + (cx + 1) * kMagCell, m.top + (cy + 1) * kMagCell};
+                SetDCBrushColor(dcBack, col);
+                FillRect(dcBack, &cell, (HBRUSH)GetStockObject(DC_BRUSH));
+            }
+        }
         RECT c{m.left + half * kMagCell, m.top + half * kMagCell, m.left + (half + 1) * kMagCell, m.top + (half + 1) * kMagCell};
         RECT co = c;
         InflateRect(&co, 1, 1);
@@ -169,8 +184,11 @@ struct Overlay {
         RECT mf{m.left - 1, m.top - 1, m.right + 1, m.top + kMagSize + 1};
         Frame(dcBack, mf, RGB(255, 255, 255), 1);
         wchar_t pos[48];
-        COLORREF px = GetPixel(dcOrig, cur.x, cur.y);
-        swprintf_s(pos, L"%d, %d  #%02X%02X%02X", cur.x + vs.left, cur.y + vs.top, GetRValue(px), GetGValue(px), GetBValue(px));
+        uint32_t cpx = (origBits && cur.x >= 0 && cur.y >= 0 && cur.x < W && cur.y < H)
+                           ? origBits[(size_t)cur.y * W + cur.x]
+                           : 0;
+        swprintf_s(pos, L"%d, %d  #%02X%02X%02X", cur.x + vs.left, cur.y + vs.top,
+                   (unsigned)((cpx >> 16) & 255), (unsigned)((cpx >> 8) & 255), (unsigned)(cpx & 255));
         Text(dcBack, pos, {m.left - 1, m.top + kMagSize + 1, m.right + 1, m.bottom});
         RestoreDC(dcBack, sv);
     }
@@ -305,7 +323,7 @@ LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
-        if (w == VK_ESCAPE) o->Finish(false, {});
+        if (w == VK_ESCAPE || w == VK_F4) o->Finish(false, {});
         else if (w == VK_RETURN && !o->dragging) {
             RECT r{0, 0, o->W, o->H};
             o->Finish(true, o->hasHover ? o->hover : r);
@@ -320,6 +338,19 @@ LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             o->UpdateSelection(o->cur, 0, 0);
             o->Update();
         }
+        return 0;
+    case WM_CAPTURECHANGED:
+        if ((HWND)l != h && o->dragging) {
+            o->dragging = false;
+            o->UpdateHover();
+            o->Update();
+        }
+        return 0;
+    case WM_CLOSE:
+        o->Finish(false, {});
+        return 0;
+    case WM_DESTROY:
+        o->done = true;
         return 0;
     case WM_KEYUP:
     case WM_SYSKEYUP:
@@ -370,7 +401,7 @@ bool SelectRegion(const Image& screen, RECT vs, RECT& out, bool forRecording) {
     QueryPerformanceCounter(&t1);
     Log(L"overlay: shown in %.1f ms", (t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart);
     MSG msg;
-    while (!o.done) {
+    while (!o.done && IsWindow(o.hwnd)) {
         int r = GetMessageW(&msg, nullptr, 0, 0);
         if (r <= 0) {
             if (r == 0) PostQuitMessage((int)msg.wParam);
@@ -379,7 +410,7 @@ bool SelectRegion(const Image& screen, RECT vs, RECT& out, bool forRecording) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    DestroyWindow(o.hwnd);
+    if (IsWindow(o.hwnd)) DestroyWindow(o.hwnd);
     out = o.result;
     return o.ok;
 }

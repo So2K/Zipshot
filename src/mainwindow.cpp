@@ -92,7 +92,7 @@ constexpr UINT kCapBase = 1, kAfterBase = 20, kLangRu = 40, kLangEn = 41, kImpor
                kSound = 45, kAutoUpdate = 46, kCheckUpdate = 47, kInstallUpdate = 48;
 enum : UINT { M_Open = 100, M_Editor, M_CopyImage, M_CopyFile, M_CopyPath, M_ShowFolder, M_Delete, M_Combine, M_CursorFollow };
 constexpr UINT_PTR kTimerRun = 1, kTimerFlash = 2;
-constexpr size_t kMaxThumbs = 240;
+constexpr size_t kMaxThumbs = 64;
 constexpr UINT kSearch = 400, kPaste = 401, kNewest = 402, kOldest = 403, kUpdatePill = 404, kFilterBase = 410;
 
 struct IconBmp { HBITMAP normal = nullptr, gray = nullptr; };
@@ -177,7 +177,7 @@ HBITMAP MakeThumb(const std::wstring& path, int w, int h, int& outW, int& outH) 
     if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&fac)))) return nullptr;
     HBITMAP hb = nullptr;
     int req = std::max(w, h);
-    if (FAILED(fac->GetImage(SIZE{req, req}, SIIGBF_BIGGERSIZEOK | SIIGBF_RESIZETOFIT, &hb)) || !hb) return nullptr;
+    if (FAILED(fac->GetImage(SIZE{req, req}, SIIGBF_RESIZETOFIT, &hb)) || !hb) return nullptr;
     BITMAP bm{};
     GetObjectW(hb, sizeof(bm), &bm);
     int sw = bm.bmWidth, sh = std::abs(bm.bmHeight);
@@ -1822,7 +1822,7 @@ public:
         if (files_.empty()) files_ = DroppedImages(data);
         Update(pt, effect, false);
         if (helper_) helper_->Drop(data, (POINT*)&pt, *effect);
-        if (g_mw && *effect != DROPEFFECT_NONE) {
+        if (g_mw && *effect != DROPEFFECT_NONE && g_mw->dropTile >= 0 && g_mw->dropTile < (int)g_mw->files.size()) {
             std::wstring target = g_mw->files[g_mw->dropTile].path;
             int side = g_mw->dropSide;
             std::vector<std::wstring> paths;
@@ -1938,6 +1938,12 @@ LRESULT CALLBACK MainWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         break;
     }
     case WM_SIZE:
+        if (w == SIZE_MINIMIZED) {
+            SetThumbQueue({});
+            FreeAllThumbs();
+            TrimMemory();
+            return 0;
+        }
         LayoutToolbar();
         ClampScroll();
         InvalidateRect(h, nullptr, FALSE);
@@ -2175,7 +2181,13 @@ LRESULT CALLBACK MainWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_mw->pendingCmd = 0;
             RunOnMain([cmd, restore] {
                 RunCommand(cmd);
-                if (restore && g_mw && !IsWindowVisible(g_mw->hwnd)) ShowWindow(g_mw->hwnd, SW_SHOWNA);
+                if (g_mw) {
+                    if (restore) {
+                        if (!IsWindowVisible(g_mw->hwnd)) ShowWindow(g_mw->hwnd, SW_SHOWNA);
+                    } else {
+                        DestroyWindow(g_mw->hwnd);  // Don't leak hidden gallery RAM during screen recordings!
+                    }
+                }
             });
         } else if (w == kTimerFlash) {
             if (--g_mw->flash <= 0) {
@@ -2306,6 +2318,7 @@ void MainWindowNotifyCapture(const std::wstring& path) {
 IDropTarget* MainWindowDropTargetForTest() { return g_mw ? g_mw->drop : nullptr; }
 
 void MainWindowRefresh() {
+    SettingsDialogRefresh();
     if (!g_mw) return;
     CreateFonts();
     Measure();

@@ -176,6 +176,7 @@ std::wstring NewOutputPath(const wchar_t* extension) {
 }
 void CopyFileToClipboard(const std::wstring& path) { test::clipboard = path; }
 void PlayUiSound(Sound) {}
+void ReleaseCaptureStaging() {}
 void ShowToast(ImagePtr, const std::wstring&, const std::wstring& title) { test::toast = title; }
 void MainWindowNotifyCapture(const std::wstring& path) { test::notified.push_back(path); }
 HBITMAP CreateDib(int width, int height, void** bits) {
@@ -280,6 +281,7 @@ Mode ParseMode(const std::wstring&) { return Mode::None; }
 const wchar_t* ModeToSetting(Mode) { return L""; }
 bool IsWasapiSetting(const std::wstring&) { return false; }
 bool Recorder::Start(const std::wstring&, Mode, bool, uint32_t) { return false; }
+void Recorder::SetPaused(bool) {}
 void Recorder::SetMuted(bool) {}
 bool Recorder::Muted() const { return false; }
 bool Recorder::Active() const { return false; }

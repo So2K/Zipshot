@@ -81,21 +81,21 @@ bool RunCaptureBytes(const std::wstring& exe, const std::vector<std::wstring>& a
     out.clear();
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
-    if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
+    if (!CreatePipe(&rd, &wr, &sa, 256 * 1024)) return false;
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
     STARTUPINFOW si{sizeof(si)};
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = nul;
+    si.hStdInput = nul != INVALID_HANDLE_VALUE ? nul : nullptr;
     si.hStdOutput = wr;
-    si.hStdError = mergeStderr ? wr : nul;
+    si.hStdError = mergeStderr ? wr : (nul != INVALID_HANDLE_VALUE ? nul : nullptr);
     std::wstring cmd = QuoteArg(exe);
     for (const auto& a : args) cmd += L" " + QuoteArg(a);
     PROCESS_INFORMATION pi{};
     BOOL ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
                              nullptr, nullptr, &si, &pi);
     CloseHandle(wr);
-    CloseHandle(nul);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
     if (!ok) { CloseHandle(rd); return false; }
 
     ULONGLONG t0 = GetTickCount64();
@@ -321,7 +321,8 @@ struct VideoEditor {
     // Async state
     std::atomic_uint64_t seekGen{0};
     std::shared_ptr<std::atomic_bool> alive = std::make_shared<std::atomic_bool>(true);
-    bool seeking = false, exporting = false;
+    bool seeking = false, hasPendingSeek = false, exporting = false;
+    double pendingSeekTime = 0.0;
     std::wstring status;
 
     // UI interaction
@@ -434,6 +435,13 @@ struct VideoEditor {
 
     void LaunchSeek() {
         if (!meta.valid) return;
+        if (seeking) {
+            hasPendingSeek = true;
+            pendingSeekTime = playhead;
+            return;
+        }
+        seeking = true;
+        hasPendingSeek = false;
         uint64_t gen = ++seekGen;
         double t = playhead;
         RECT v = VideoRect();
@@ -448,7 +456,8 @@ struct VideoEditor {
         std::thread([aliveFlag, h, ff, p, t, tw, th, gen] {
             auto* f = new FrameData;
             f->gen = gen;
-            if (DecodeFrameAt(ff, p, t, tw, th, *f) && aliveFlag->load() && IsWindow(h)) {
+            DecodeFrameAt(ff, p, t, tw, th, *f);
+            if (aliveFlag->load() && IsWindow(h)) {
                 if (!PostMessageW(h, WM_VE_FRAME, 0, (LPARAM)f)) delete f;
             } else {
                 delete f;
@@ -482,7 +491,12 @@ struct VideoEditor {
             auto* res = new ExportResult;
             res->replaced = replaceOriginal;
 
-            std::wstring target = replaceOriginal ? (src + L".ve_tmp.mp4") : MakeEditCopyPath(src);
+            const wchar_t* ext = PathFindExtensionW(src.c_str());
+            std::wstring outExt = (ext && *ext) ? ext : L".mp4";
+            bool isMp4Family = _wcsicmp(outExt.c_str(), L".mp4") == 0 || _wcsicmp(outExt.c_str(), L".mov") == 0 ||
+                               _wcsicmp(outExt.c_str(), L".m4v") == 0;
+            std::wstring target = replaceOriginal ? (src + L".ve_tmp" + outExt) : MakeEditCopyPath(src);
+            if (!replaceOriginal) isMp4Family = true;
             if (target.empty()) {
                 res->error = Tr(L"Не удалось выбрать имя выходного файла.", L"Could not choose output filename.");
             } else {
@@ -504,7 +518,6 @@ struct VideoEditor {
                 bool ok = false;
                 std::string errOut;
                 if (!needCrop) {
-                    // COSMIC SPEED: pure stream copy, zero video re-encoding!
                     auto a = buildBase(true);
                     a.push_back(L"-map"); a.push_back(L"0:v:0");
                     if (mute) {
@@ -515,13 +528,12 @@ struct VideoEditor {
                     }
                     a.push_back(L"-c:v"); a.push_back(L"copy");
                     a.push_back(L"-avoid_negative_ts"); a.push_back(L"make_zero");
-                    a.push_back(L"-movflags"); a.push_back(L"+faststart");
+                    if (isMp4Family) { a.push_back(L"-movflags"); a.push_back(L"+faststart"); }
                     a.push_back(target);
                     ok = RunCaptureBytes(ff, a, errOut, 120000, true);
                 } else {
                     std::wstring vf = L"crop=" + std::to_wstring(cw) + L":" + std::to_wstring(ch) + L":" +
                                       std::to_wstring(cx) + L":" + std::to_wstring(cy) + L",format=yuv420p";
-                    // 1. Try NVENC p1 hardware encode (500+ FPS!)
                     auto runEnc = [&](const std::vector<std::wstring>& vEnc) {
                         auto a = buildBase(true);
                         a.push_back(L"-vf"); a.push_back(vf);
@@ -533,7 +545,7 @@ struct VideoEditor {
                             a.push_back(L"-map"); a.push_back(L"0:a?");
                             a.push_back(L"-c:a"); a.push_back(L"copy");
                         }
-                        a.push_back(L"-movflags"); a.push_back(L"+faststart");
+                        if (isMp4Family) { a.push_back(L"-movflags"); a.push_back(L"+faststart"); }
                         a.push_back(target);
                         return RunCaptureBytes(ff, a, errOut, 300000, true);
                     };
@@ -629,17 +641,15 @@ struct VideoEditor {
 
     void FillAlpha(HDC dc, RECT r, COLORREF c, BYTE alpha) const {
         if (r.right <= r.left || r.bottom <= r.top) return;
-        void* bits = nullptr;
-        HBITMAP px = CreateDib(1, 1, &bits);
-        if (!px || !bits) { if (px) DeleteObject(px); return; }
-        *(uint32_t*)bits = 0xFF000000u | GetRValue(c) << 16 | GetGValue(c) << 8 | GetBValue(c);
-        HDC mem = CreateCompatibleDC(dc);
-        HGDIOBJ old = SelectObject(mem, px);
+        static void* bits = nullptr;
+        static HBITMAP px = CreateDib(1, 1, &bits);
+        static HDC mem = CreateCompatibleDC(nullptr);
+        static HGDIOBJ initSel = px && mem ? SelectObject(mem, px) : nullptr;
+        (void)initSel;
+        if (!px || !bits || !mem) return;
+        *(uint32_t*)bits = 0xFF000000u | (GetRValue(c) << 16) | (GetGValue(c) << 8) | GetBValue(c);
         BLENDFUNCTION bf{AC_SRC_OVER, 0, alpha, 0};
         AlphaBlend(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, mem, 0, 0, 1, 1, bf);
-        SelectObject(mem, old);
-        DeleteDC(mem);
-        DeleteObject(px);
     }
 
     void Paint(HDC wdc) {
@@ -858,6 +868,7 @@ LRESULT CALLBACK VideoEditorProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_VE_FRAME: {
+        ve->seeking = false;
         auto* fd = (FrameData*)l;
         if (fd) {
             if (fd->gen == ve->seekGen.load() && fd->w > 0 && fd->h > 0) {
@@ -875,6 +886,10 @@ LRESULT CALLBACK VideoEditorProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 }
             }
             delete fd;
+        }
+        if (ve->hasPendingSeek) {
+            ve->playhead = std::clamp(ve->pendingSeekTime, 0.0, ve->meta.duration);
+            ve->LaunchSeek();
         }
         return 0;
     }
@@ -914,8 +929,20 @@ LRESULT CALLBACK VideoEditorProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 MainWindowNotifyCapture(res->outPath);
                 ShowToast(nullptr, res->outPath, Tr(L"Видео сохранено", L"Video saved"));
                 if (res->replaced) {
+                    DeleteFileW((res->outPath + L".cursor.json").c_str());
                     ve->cropL = ve->cropT = 0.0;
                     ve->cropR = ve->cropB = 1.0;
+                    ve->muteAudio = false;
+                    std::wstring ff = ve->ffmpeg, p = ve->path;
+                    auto aliveFlag = ve->alive;
+                    std::thread([aliveFlag, h, ff, p] {
+                        auto* pm = new VideoMeta(ProbeVideo(ff, p));
+                        if (aliveFlag->load() && IsWindow(h)) {
+                            if (!PostMessageW(h, WM_VE_PROBED, 0, (LPARAM)pm)) delete pm;
+                        } else {
+                            delete pm;
+                        }
+                    }).detach();
                 }
             } else {
                 ve->status = res->error;
@@ -993,6 +1020,7 @@ LRESULT CALLBACK VideoEditorProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_LBUTTONDOWN: {
+        if (ve->exporting) return 0;
         POINT p{(short)LOWORD(l), (short)HIWORD(l)};
         int btn = ve->HitButton(p);
         if (btn != B_None) {
@@ -1014,6 +1042,22 @@ LRESULT CALLBACK VideoEditorProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     }
+    case WM_CAPTURECHANGED:
+        if ((HWND)l != h && ve->drag != D_None) ve->drag = D_None;
+        return 0;
+    case WM_DPICHANGED: {
+        ve->dpi = HIWORD(w);
+        if (ve->font) DeleteObject(ve->font);
+        if (ve->bold) DeleteObject(ve->bold);
+        ve->font = CreateFontW(-ve->S(13), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        ve->bold = CreateFontW(-ve->S(13), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        if (l) {
+            const RECT* nr = (const RECT*)l;
+            SetWindowPos(h, nullptr, nr->left, nr->top, nr->right - nr->left, nr->bottom - nr->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    }
     case WM_LBUTTONUP:
         if (ve->drag != D_None) {
             bool wasSeek = ve->drag == D_Playhead || ve->drag == D_TrimIn || ve->drag == D_TrimOut;
@@ -1026,6 +1070,7 @@ LRESULT CALLBACK VideoEditorProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         if (w == VK_ESCAPE) { DestroyWindow(h); return 0; }
+        if (ve->exporting) return 0;
         if (w == VK_RETURN || (ctrl && w == 'S')) { ve->StartExport(ctrl && shift); return 0; }
         if (w == 'M' && ve->meta.hasAudio) { ve->muteAudio = !ve->muteAudio; InvalidateRect(h, nullptr, FALSE); return 0; }
         if (w == 'I' && ve->meta.valid) { ve->trimIn = std::min(ve->playhead, std::max(0.0, ve->trimOut - 0.1)); InvalidateRect(h, nullptr, FALSE); return 0; }

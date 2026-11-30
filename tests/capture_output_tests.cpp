@@ -58,6 +58,7 @@ Mode ParseMode(const std::wstring&) { return Mode::None; }
 const wchar_t* ModeToSetting(Mode) { return L""; }
 bool IsWasapiSetting(const std::wstring&) { return false; }
 bool Recorder::Start(const std::wstring&, Mode, bool, uint32_t) { return false; }
+void Recorder::SetPaused(bool) {}
 void Recorder::SetMuted(bool) {}
 bool Recorder::Muted() const { return false; }
 bool Recorder::Active() const { return false; }

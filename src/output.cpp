@@ -12,14 +12,17 @@
 #include <wrl/client.h>
 #include <random>
 #include <algorithm>
+#include <atomic>
 #include <ctime>
+#include <mutex>
 
 using Microsoft::WRL::ComPtr;
 
+static std::mutex g_cfgMu;
 static std::wstring g_saveDir;
-static int g_jpegOverKB = 2048;
-static int g_jpegQuality = 90;
-static bool g_sound = true, g_soundCapture = true, g_soundDone = true, g_soundAction = true;
+static std::atomic<int> g_jpegOverKB{2048};
+static std::atomic<int> g_jpegQuality{90};
+static std::atomic<bool> g_sound{true}, g_soundCapture{true}, g_soundDone{true}, g_soundAction{true};
 static std::wstring g_namePattern, g_namePatternWindow, g_subFolderPattern;
 static std::wstring g_ffmpeg;
 
@@ -41,41 +44,53 @@ void LoadSettings() {
         WritePrivateProfileStringW(L"main", L"Sound", L"1", ini.c_str());
         WritePrivateProfileStringW(L"main", L"FFmpeg", L"", ini.c_str());
     }
-    g_saveDir = IniStr(L"SaveDir", L"");
-    if (g_saveDir.empty()) {
+    std::wstring saveDir = IniStr(L"SaveDir", L"");
+    if (saveDir.empty()) {
         wchar_t* pics = nullptr;
         SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &pics);
-        g_saveDir = std::wstring(pics ? pics : L".") + L"\\Zipshot";
+        saveDir = std::wstring(pics ? pics : L".") + L"\\Zipshot";
         CoTaskMemFree(pics);
     }
-    g_jpegOverKB = _wtoi(IniStr(L"JpegOverKB", L"2048").c_str());
-    g_jpegQuality = std::clamp(_wtoi(IniStr(L"JpegQuality", L"90").c_str()), 1, 100);
-    g_sound = IniStr(L"Sound", L"1") != L"0";
-    g_soundCapture = IniStr(L"SoundCapture", L"1") != L"0";
-    g_soundDone = IniStr(L"SoundDone", L"1") != L"0";
-    g_soundAction = IniStr(L"SoundAction", L"1") != L"0";
+    g_jpegOverKB.store(_wtoi(IniStr(L"JpegOverKB", L"2048").c_str()), std::memory_order_relaxed);
+    g_jpegQuality.store(std::clamp(_wtoi(IniStr(L"JpegQuality", L"90").c_str()), 1, 100), std::memory_order_relaxed);
+    g_sound.store(IniStr(L"Sound", L"1") != L"0", std::memory_order_relaxed);
+    g_soundCapture.store(IniStr(L"SoundCapture", L"1") != L"0", std::memory_order_relaxed);
+    g_soundDone.store(IniStr(L"SoundDone", L"1") != L"0", std::memory_order_relaxed);
+    g_soundAction.store(IniStr(L"SoundAction", L"1") != L"0", std::memory_order_relaxed);
     // ShareX name patterns (UploadSettings.NameFormatPattern*, SaveImageSubFolderPattern).
-    g_namePattern = IniString(L"main", L"NamePattern", L"%pn_%ra{10}");
-    g_namePatternWindow = IniString(L"main", L"NamePatternWindow", L"%pn_%ra{10}");
-    g_subFolderPattern = IniString(L"main", L"SubFolderPattern", L"%y-%mo");
-    g_ffmpeg = IniStr(L"FFmpeg", L"");
+    std::wstring np = IniString(L"main", L"NamePattern", L"%pn_%ra{10}");
+    std::wstring npw = IniString(L"main", L"NamePatternWindow", L"%pn_%ra{10}");
+    std::wstring sfp = IniString(L"main", L"SubFolderPattern", L"%y-%mo");
+    std::wstring ff = IniStr(L"FFmpeg", L"");
+    {
+        std::lock_guard<std::mutex> lk(g_cfgMu);
+        g_saveDir = std::move(saveDir);
+        g_namePattern = std::move(np);
+        g_namePatternWindow = std::move(npw);
+        g_subFolderPattern = std::move(sfp);
+        g_ffmpeg = std::move(ff);
+    }
 }
 
 bool GetSettingBool(const wchar_t* key, bool def) { return IniStr(key, def ? L"1" : L"0") != L"0"; }
 
 void SetSettingBool(const wchar_t* key, bool value) {
+    EnsureUnicodeIni();
     WritePrivateProfileStringW(L"main", key, value ? L"1" : L"0", IniPath().c_str());
-    if (_wcsicmp(key, L"Sound") == 0) g_sound = value;
-    else if (_wcsicmp(key, L"SoundCapture") == 0) g_soundCapture = value;
-    else if (_wcsicmp(key, L"SoundDone") == 0) g_soundDone = value;
-    else if (_wcsicmp(key, L"SoundAction") == 0) g_soundAction = value;
+    if (_wcsicmp(key, L"Sound") == 0) g_sound.store(value, std::memory_order_relaxed);
+    else if (_wcsicmp(key, L"SoundCapture") == 0) g_soundCapture.store(value, std::memory_order_relaxed);
+    else if (_wcsicmp(key, L"SoundDone") == 0) g_soundDone.store(value, std::memory_order_relaxed);
+    else if (_wcsicmp(key, L"SoundAction") == 0) g_soundAction.store(value, std::memory_order_relaxed);
 }
 
-bool SoundEnabled() { return g_sound; }
+bool SoundEnabled() { return g_sound.load(std::memory_order_relaxed); }
 
 void SetSoundEnabled(bool on) { SetSettingBool(L"Sound", on); }
 
-std::wstring SaveDirRoot() { return g_saveDir; }
+std::wstring SaveDirRoot() {
+    std::lock_guard<std::mutex> lk(g_cfgMu);
+    return g_saveDir;
+}
 
 // Process name and title of the foreground window (empty when it is Zipshot itself or unknown).
 static void ForegroundInfo(std::wstring& process, std::wstring& title) {
@@ -101,7 +116,7 @@ static void ForegroundInfo(std::wstring& process, std::wstring& title) {
 // ShareX NameParser tokens: %pn %t %y %yy %mo %mon %mon2 %d %h %mi %s %ms %pm %w %unix %guid %cn %un
 // %ra{n} (random alphanumeric) %rn{n} (random digits) %rx{n} (random hex). Unknown tokens stay as typed.
 static std::wstring ExpandPattern(const std::wstring& pat, const std::wstring& process, const std::wstring& title) {
-    static std::mt19937 rng{std::random_device{}()};
+    thread_local std::mt19937 rng{std::random_device{}()};
     static const wchar_t* months[] = {L"January", L"February", L"March", L"April", L"May", L"June", L"July", L"August",
                                       L"September", L"October", L"November", L"December"};
     static const wchar_t* days[] = {L"Sunday", L"Monday", L"Tuesday", L"Wednesday", L"Thursday", L"Friday", L"Saturday"};
@@ -187,16 +202,30 @@ static std::wstring CleanName(std::wstring s, bool allowDirs) {
 std::wstring NewOutputPath(const wchar_t* ext) {
     std::wstring process, title;
     ForegroundInfo(process, title);
-    std::wstring dir = g_saveDir;
-    std::wstring sub = CleanName(ExpandPattern(g_subFolderPattern, process, title), true);
+    std::wstring dir, subPat, namePat, namePatWin;
+    {
+        std::lock_guard<std::mutex> lk(g_cfgMu);
+        dir = g_saveDir;
+        subPat = g_subFolderPattern;
+        namePat = g_namePattern;
+        namePatWin = g_namePatternWindow;
+    }
+    std::wstring sub = CleanName(ExpandPattern(subPat, process, title), true);
     if (!sub.empty() && sub.find(L"..") == std::wstring::npos) dir += L"\\" + sub;
     SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-    // ShareX uses the active-window pattern whenever the capture knows a window or process name.
     bool windowKnown = !process.empty() || !title.empty();
-    const std::wstring& pat = windowKnown && !g_namePatternWindow.empty() ? g_namePatternWindow : g_namePattern;
+    const std::wstring& pat = windowKnown && !namePatWin.empty() ? namePatWin : namePat;
     std::wstring name = CleanName(ExpandPattern(pat, process, title), false);
-    if (name.size() > 180) name.resize(180);
+    size_t maxStem = dir.size() + 20 < MAX_PATH ? std::min<size_t>(180, MAX_PATH - dir.size() - 20) : 32;
+    if (name.size() > maxStem) name.resize(maxStem);
+    if (!name.empty() && name.back() >= 0xD800 && name.back() <= 0xDBFF) name.pop_back();
+    while (!name.empty() && (name.back() == L' ' || name.back() == L'.')) name.pop_back();
     if (name.empty()) name = CleanName(ExpandPattern(L"%pn_%ra{10}", process, title), false);
+    std::wstring dev = name.substr(0, name.find(L'.'));
+    if (!_wcsicmp(dev.c_str(), L"CON") || !_wcsicmp(dev.c_str(), L"PRN") || !_wcsicmp(dev.c_str(), L"AUX") || !_wcsicmp(dev.c_str(), L"NUL") ||
+        (dev.size() == 4 && (!_wcsnicmp(dev.c_str(), L"COM", 3) || !_wcsnicmp(dev.c_str(), L"LPT", 3)) && dev[3] >= L'1' && dev[3] <= L'9')) {
+        name.insert(name.begin(), L'_');
+    }
     std::wstring path = dir + L"\\" + name + L"." + ext;
     for (int n = 1; GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES && n < 1000; ++n)
         path = dir + L"\\" + name + L" (" + std::to_wstring(n) + L")." + ext;
@@ -229,7 +258,7 @@ static bool Encode(const Image& img, IStream* stream, bool jpeg) {
         VARIANT v;
         VariantInit(&v);
         v.vt = VT_R4;
-        v.fltVal = g_jpegQuality / 100.0f;
+        v.fltVal = g_jpegQuality.load(std::memory_order_relaxed) / 100.0f;
         props->Write(1, &opt, &v);
     }
     if (FAILED(frame->Initialize(props.Get())) || FAILED(frame->SetSize(img.w, img.h))) return false;
@@ -284,8 +313,16 @@ bool EncodeImage(const Image& img, const std::wstring& path, bool jpeg) {
     return Encode(img, s.Get(), jpeg);
 }
 
+static std::wstring ReplaceWithJpgExt(const std::wstring& p) {
+    size_t dot = p.find_last_of(L'.');
+    size_t slash = p.find_last_of(L"\\/");
+    if (dot == std::wstring::npos || (slash != std::wstring::npos && dot < slash)) return p + L".jpg";
+    return p.substr(0, dot) + L".jpg";
+}
+
 bool SaveImageAuto(const Image& img, std::wstring& path) {
-    if (img.alpha || g_jpegOverKB <= 0) {
+    const int jpegOverKB = g_jpegOverKB.load(std::memory_order_relaxed);
+    if (img.alpha || jpegOverKB <= 0) {
         std::vector<uint8_t> png;
         if (TryEncodePngFast(img, png)) return WriteFileBytes(path, png.data(), png.size());
     }
@@ -293,16 +330,16 @@ bool SaveImageAuto(const Image& img, std::wstring& path) {
     mem.Attach(SHCreateMemStream(nullptr, 0));
     if (!mem) return false;
     ComPtr<PngLimitStream> limited;
-    if (!img.alpha && g_jpegOverKB > 0)
-        limited.Attach(new PngLimitStream(mem.Get(), (uint64_t)g_jpegOverKB * 1024));
+    if (!img.alpha && jpegOverKB > 0)
+        limited.Attach(new PngLimitStream(mem.Get(), (uint64_t)jpegOverKB * 1024));
     const bool pngOk = Encode(img, limited ? static_cast<IStream*>(limited.Get()) : mem.Get(), false);
     const bool thresholdExceeded = limited && limited->Exceeded();
     if (!pngOk && !thresholdExceeded) return false;
     STATSTG st{};
     if (FAILED(mem->Stat(&st, STATFLAG_NONAME))) return false;
     size_t size = (size_t)st.cbSize.QuadPart;
-    if (thresholdExceeded || (!img.alpha && g_jpegOverKB > 0 && size > (size_t)g_jpegOverKB * 1024)) {
-        path = path.substr(0, path.find_last_of(L'.')) + L".jpg";
+    if (thresholdExceeded || (!img.alpha && jpegOverKB > 0 && size > (size_t)jpegOverKB * 1024)) {
+        path = ReplaceWithJpgExt(path);
         mem.Attach(SHCreateMemStream(nullptr, 0));
         if (!mem || !Encode(img, mem.Get(), true) || FAILED(mem->Stat(&st, STATFLAG_NONAME))) return false;
         size = (size_t)st.cbSize.QuadPart;
@@ -378,9 +415,10 @@ PreparedPngPtr PreparePng(std::shared_ptr<const Image> image) {
 bool SavePreparedImageAuto(const PreparedPngPtr& prepared, std::wstring& path) {
     if (!prepared || !prepared->Valid()) return false;
     const Image& image = *prepared->image;
+    const int jpegOverKB = g_jpegOverKB.load(std::memory_order_relaxed);
     // WIC PNG size is unchanged, including the automatic-JPEG decision.
-    if (!image.alpha && g_jpegOverKB > 0 && prepared->png.size() > (size_t)g_jpegOverKB * 1024) {
-        path = path.substr(0, path.find_last_of(L'.')) + L".jpg";
+    if (!image.alpha && jpegOverKB > 0 && prepared->png.size() > (size_t)jpegOverKB * 1024) {
+        path = ReplaceWithJpgExt(path);
         ComPtr<IStream> stream;
         stream.Attach(SHCreateMemStream(nullptr, 0));
         std::vector<BYTE> jpeg;
@@ -429,8 +467,9 @@ bool LoadImageFile(const std::wstring& path, Image& out) {
 }
 
 static bool OpenClipboardRetry() {
+    HWND owner = (g_main && IsWindow(g_main)) ? g_main : nullptr;
     for (int i = 0; i < 20; ++i) {
-        if (OpenClipboard(g_main)) return true;
+        if (OpenClipboard(owner)) return true;
         Sleep(15);
     }
     return false;
@@ -528,20 +567,37 @@ void CopyTextToClipboard(const std::wstring& text) {
 }
 
 void PlayUiSound(Sound s) {
-    if (!g_sound) return;
-    if ((s == S_Capture && !g_soundCapture) || (s == S_TaskDone && !g_soundDone) || (s == S_Action && !g_soundAction)) return;
+    if (!g_sound.load(std::memory_order_relaxed)) return;
+    if ((s == S_Capture && !g_soundCapture.load(std::memory_order_relaxed)) ||
+        (s == S_TaskDone && !g_soundDone.load(std::memory_order_relaxed)) ||
+        (s == S_Action && !g_soundAction.load(std::memory_order_relaxed)))
+        return;
     static const wchar_t* names[] = {L"CAPTURE", L"TASKDONE", L"ERRORSND", L"ACTIONDONE"};
     PlaySoundW(names[s], g_inst, SND_RESOURCE | SND_ASYNC | SND_NODEFAULT);
 }
 
 std::wstring FindFFmpeg() {
-    if (!g_ffmpeg.empty() && GetFileAttributesW(g_ffmpeg.c_str()) != INVALID_FILE_ATTRIBUTES) return g_ffmpeg;
-    wchar_t buf[MAX_PATH];
-    if (SearchPathW(nullptr, L"ffmpeg.exe", nullptr, MAX_PATH, buf, nullptr)) return g_ffmpeg = buf;
-    wchar_t local[MAX_PATH];
-    ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\Microsoft\\WinGet\\Links\\ffmpeg.exe", local, MAX_PATH);
-    if (GetFileAttributesW(local) != INVALID_FILE_ATTRIBUTES) return g_ffmpeg = local;
-    std::wstring exeLocal = ExeDir() + L"\\ffmpeg.exe";
-    if (GetFileAttributesW(exeLocal.c_str()) != INVALID_FILE_ATTRIBUTES) return g_ffmpeg = exeLocal;
-    return L"";
+    std::wstring configured;
+    {
+        std::lock_guard<std::mutex> lk(g_cfgMu);
+        configured = g_ffmpeg;
+    }
+    if (!configured.empty() && GetFileAttributesW(configured.c_str()) != INVALID_FILE_ATTRIBUTES) return configured;
+    std::wstring found;
+    wchar_t buf[MAX_PATH]{};
+    if (SearchPathW(nullptr, L"ffmpeg.exe", nullptr, MAX_PATH, buf, nullptr)) found = buf;
+    if (found.empty()) {
+        wchar_t local[MAX_PATH]{};
+        ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\Microsoft\\WinGet\\Links\\ffmpeg.exe", local, MAX_PATH);
+        if (GetFileAttributesW(local) != INVALID_FILE_ATTRIBUTES) found = local;
+    }
+    if (found.empty()) {
+        std::wstring exeLocal = ExeDir() + L"\\ffmpeg.exe";
+        if (GetFileAttributesW(exeLocal.c_str()) != INVALID_FILE_ATTRIBUTES) found = exeLocal;
+    }
+    if (!found.empty()) {
+        std::lock_guard<std::mutex> lk(g_cfgMu);
+        g_ffmpeg = found;
+    }
+    return found;
 }

@@ -1,19 +1,23 @@
 #include "common.h"
+#include "sharex_import.h"
 #include <shlobj.h>
+#include <atomic>
 
 // UI language: zipshot.ini [main] Language=ru|en. Read once, switched at runtime from the menus.
 
 namespace {
-int g_lang = -1;  // -1 unknown, 0 ru, 1 en
+std::atomic<int> g_lang{-1};  // -1 unknown, 0 ru, 1 en
 }
 
 bool IsEnglish() {
-    if (g_lang < 0) {
-        wchar_t buf[8];
+    int v = g_lang.load(std::memory_order_relaxed);
+    if (v < 0) {
+        wchar_t buf[8]{};
         GetPrivateProfileStringW(L"main", L"Language", L"ru", buf, 8, (ExeDir() + L"\\zipshot.ini").c_str());
-        g_lang = _wcsicmp(buf, L"en") == 0 ? 1 : 0;
+        v = _wcsicmp(buf, L"en") == 0 ? 1 : 0;
+        g_lang.store(v, std::memory_order_relaxed);
     }
-    return g_lang == 1;
+    return v == 1;
 }
 
 namespace {
@@ -48,6 +52,7 @@ void SetAutostart(bool on) {
 }
 
 void SetEnglish(bool en) {
-    g_lang = en ? 1 : 0;
+    g_lang.store(en ? 1 : 0, std::memory_order_relaxed);
+    EnsureUnicodeIni();
     WritePrivateProfileStringW(L"main", L"Language", en ? L"en" : L"ru", (ExeDir() + L"\\zipshot.ini").c_str());
 }

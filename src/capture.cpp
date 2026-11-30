@@ -4,6 +4,7 @@
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <cmath>
 
 using Microsoft::WRL::ComPtr;
 
@@ -62,6 +63,7 @@ namespace {
 
 struct DdaOutput {
     ComPtr<IDXGIOutput1> out;
+    ComPtr<IDXGIOutputDuplication> dup;
     ComPtr<ID3D11Texture2D> staging;
     UINT stagingW = 0, stagingH = 0;
 };
@@ -71,7 +73,8 @@ struct DdaAdapter {
     ComPtr<ID3D11DeviceContext> ctx;
     std::vector<DdaOutput> outputs;
 };
-std::vector<DdaAdapter> g_dda;  // created on first capture, kept (a few hundred KB)
+ComPtr<IDXGIFactory1> g_ddaFactory;
+std::vector<DdaAdapter> g_dda;
 
 // Fast opaque copy (2 pixels per iteration, auto-vectorizes to SSE2/AVX2).
 inline void CopyRowOpaque(uint32_t* dst, const uint32_t* src, int count) {
@@ -86,39 +89,70 @@ inline void CopyRowOpaque(uint32_t* dst, const uint32_t* src, int count) {
     if (x < count) dst[x] = src[x] | 0xFF000000u;
 }
 
+inline uint8_t Float16ToSrgb8(uint16_t h) {
+    // IEEE 754 binary16 -> float -> scRGB (1.0 = 80 nits) -> clamped sRGB [0..255].
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant) {
+            exp = 127 - 15 + 1;
+            while (!(mant & 0x400u)) { mant <<= 1; --exp; }
+            bits = sign | (exp << 23) | ((mant & 0x3FFu) << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u;
+    } else {
+        bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    }
+    float v = 0.0f;
+    memcpy(&v, &bits, sizeof(v));
+    if (!(v > 0.0f)) return 0;
+    if (v >= 1.0f) return 255;
+    float s = v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f;
+    return (uint8_t)std::clamp((int)(s * 255.0f + 0.5f), 0, 255);
+}
+
 void InitDda() {
-    if (!g_dda.empty()) return;
-    ComPtr<IDXGIFactory1> f;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) return;
+    if (!g_dda.empty() && g_ddaFactory && g_ddaFactory->IsCurrent()) return;
+    g_dda.clear();
+    g_ddaFactory.Reset();
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&g_ddaFactory)))) return;
     ComPtr<IDXGIAdapter1> a;
-    for (UINT ai = 0; SUCCEEDED(f->EnumAdapters1(ai, &a)); ++ai, a.Reset()) {
+    for (UINT ai = 0; SUCCEEDED(g_ddaFactory->EnumAdapters1(ai, &a)); ++ai, a.Reset()) {
         DdaAdapter da;
         ComPtr<IDXGIOutput> o;
         for (UINT oi = 0; SUCCEEDED(a->EnumOutputs(oi, &o)); ++oi, o.Reset()) {
             ComPtr<IDXGIOutput1> o1;
-            DXGI_OUTPUT_DESC d;
+            DXGI_OUTPUT_DESC d{};
             if (FAILED(o->GetDesc(&d))) continue;
             if (d.AttachedToDesktop && d.Rotation <= DXGI_MODE_ROTATION_IDENTITY && SUCCEEDED(o.As(&o1)))
-                da.outputs.push_back({o1, {}, 0, 0});
+                da.outputs.push_back({o1, {}, {}, 0, 0});
         }
         if (da.outputs.empty()) continue;
         if (FAILED(D3D11CreateDevice(a.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
                                      D3D11_SDK_VERSION, &da.dev, nullptr, &da.ctx)))
             continue;
-        // Highest WDDM GPU thread priority so Zipshot's tiny capture preempts saturated 3D/UE/Blender queues.
         ComPtr<IDXGIDevice> dxgiDev;
         if (SUCCEEDED(da.dev.As(&dxgiDev))) dxgiDev->SetGPUThreadPriority(7);
         g_dda.push_back(std::move(da));
     }
 }
 
-// GDI copy of one part of the desktop into img (slow path, ~5x slower than duplication).
+// GDI copy of one part of the desktop into img (fallback when desktop is completely static on cold DDA).
 void GdiGrabInto(Image& img, RECT r, RECT part) {
     int pw = part.right - part.left, ph = part.bottom - part.top;
+    if (pw <= 0 || ph <= 0) return;
+    HDC screen = GetDC(nullptr);
+    if (!screen) return;
     void* bits = nullptr;
     HBITMAP bmp = CreateDib(pw, ph, &bits);
-    if (!bmp) return;
-    HDC screen = GetDC(nullptr);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        ReleaseDC(nullptr, screen);
+        return;
+    }
     HDC mem = CreateCompatibleDC(screen);
     HGDIOBJ old = SelectObject(mem, bmp);
     BitBlt(mem, 0, 0, pw, ph, screen, part.left, part.top, SRCCOPY);
@@ -134,57 +168,64 @@ void GdiGrabInto(Image& img, RECT r, RECT part) {
     DeleteObject(bmp);
 }
 
-// True when a sparse sample of the part is pure black: what a not-yet-filled duplication frame looks like.
-bool LooksBlack(const Image& img, RECT r, RECT part) {
-    int pw = part.right - part.left, ph = part.bottom - part.top;
-    for (int j = 0; j < 24; ++j)
-        for (int i = 0; i < 24; ++i) {
-            int x = part.left - r.left + (int)((i + 0.5) * pw / 24), y = part.top - r.top + (int)((j + 0.5) * ph / 24);
-            if (img.px[(size_t)y * img.w + x] & 0xFFFFFF) return false;
-        }
-    return true;
-}
-
 enum class Grab { Ok, Gdi, DeviceLost };
 
 // Copies the part of one output that intersects r into img.
-Grab GrabOutput(DdaAdapter& da, DdaOutput& slot, RECT r, Image& img) {
-    IDXGIOutput1* out = slot.out.Get();
-    DXGI_OUTPUT_DESC d;
-    if (FAILED(out->GetDesc(&d))) return Grab::DeviceLost;
+// Keeps `slot.dup` warm until `ReleaseCaptureStaging()` so back-to-back captures take <2ms,
+// and sizes `slot.staging` strictly to `(pw, ph)` + releases it in `TrimMemory()` so 0 MB is pinned when idle!
+Grab GrabOutput(DdaAdapter& da, DdaOutput& slot, RECT r, const DXGI_OUTPUT_DESC& d, Image& img) {
     RECT part;
     if (!IntersectRect(&part, &r, &d.DesktopCoordinates)) return Grab::Ok;
-    ComPtr<IDXGIOutputDuplication> dup;
-    HRESULT hr = out->DuplicateOutput(da.dev.Get(), &dup);
-    if (hr == E_ACCESSDENIED || hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE || hr == DXGI_ERROR_SESSION_DISCONNECTED)
-        return Grab::Gdi;  // secure desktop, too many duplications, RDP...
-    if (FAILED(hr)) return Grab::DeviceLost;
+    if (!slot.dup) {
+        HRESULT dhr = slot.out->DuplicateOutput(da.dev.Get(), &slot.dup);
+        if (dhr == E_ACCESSDENIED || dhr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE || dhr == DXGI_ERROR_SESSION_DISCONNECTED)
+            return Grab::Gdi;
+        if (FAILED(dhr)) return Grab::DeviceLost;
+    }
+
+    LARGE_INTEGER freq{}, t0{}, now{};
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+
     DXGI_OUTDUPL_FRAME_INFO fi{};
     ComPtr<IDXGIResource> res;
-    // Fail-fast timeouts: when DWM has a frame it arrives in <1ms; under 99% GPU load, avoid blocking 900ms.
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        hr = E_FAIL;
-        for (int i = 0; i < 2 && (hr = dup->AcquireNextFrame(attempt ? 20 : 16, &fi, &res)) == DXGI_ERROR_WAIT_TIMEOUT; ++i) {}
-        if (FAILED(hr) || fi.LastPresentTime.QuadPart != 0 || attempt == 1) break;
+    HRESULT hr = E_FAIL;
+    // Tight 18ms total wait budget; skip pointer-only updates (`LastPresentTime == 0`).
+    for (;;) {
+        QueryPerformanceCounter(&now);
+        double elapsedMs = (double)(now.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+        if (elapsedMs >= 18.0) { hr = DXGI_ERROR_WAIT_TIMEOUT; break; }
+        UINT waitMs = (UINT)std::clamp((int)(18.0 - elapsedMs), 1, 18);
+        hr = slot.dup->AcquireNextFrame(waitMs, &fi, &res);
+        if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            slot.dup.Reset();
+            return hr == DXGI_ERROR_ACCESS_LOST ? Grab::Gdi : Grab::DeviceLost;
+        }
+        if (FAILED(hr)) break;
+        if (fi.LastPresentTime.QuadPart != 0 && res) break;
+        // Mouse-only update: desktop surface is unpopulated, release and keep waiting within budget.
         res.Reset();
-        dup->ReleaseFrame();
+        slot.dup->ReleaseFrame();
     }
-    if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_REMOVED) return Grab::DeviceLost;
-    if (FAILED(hr)) return Grab::Gdi;
+    if (FAILED(hr) || !res || fi.LastPresentTime.QuadPart == 0) return Grab::Gdi;
+
     ComPtr<ID3D11Texture2D> tex;
-    if (!res || FAILED(res.As(&tex))) {
-        dup->ReleaseFrame();
+    if (FAILED(res.As(&tex)) || !tex) {
+        slot.dup->ReleaseFrame();
         return Grab::Gdi;
     }
-    D3D11_TEXTURE2D_DESC td;
+    D3D11_TEXTURE2D_DESC td{};
     tex->GetDesc(&td);
     UINT pw = (UINT)(part.right - part.left), ph = (UINT)(part.bottom - part.top);
     bool ok = false;
-    if (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
-        if (!slot.staging || slot.stagingW < pw || slot.stagingH < ph) {
+    if (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM || td.Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+        td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        D3D11_TEXTURE2D_DESC curSd{};
+        if (slot.staging) slot.staging->GetDesc(&curSd);
+        if (!slot.staging || slot.stagingW < pw || slot.stagingH < ph || curSd.Format != td.Format) {
             D3D11_TEXTURE2D_DESC sd{};
-            sd.Width = std::max(pw, td.Width);
-            sd.Height = std::max(ph, td.Height);
+            sd.Width = pw;
+            sd.Height = ph;
             sd.MipLevels = 1;
             sd.ArraySize = 1;
             sd.Format = td.Format;
@@ -198,29 +239,50 @@ Grab GrabOutput(DdaAdapter& da, DdaOutput& slot, RECT r, Image& img) {
             }
         }
         if (slot.staging) {
-            D3D11_BOX box{(UINT)(part.left - d.DesktopCoordinates.left), (UINT)(part.top - d.DesktopCoordinates.top), 0,
-                          (UINT)(part.right - d.DesktopCoordinates.left), (UINT)(part.bottom - d.DesktopCoordinates.top), 1};
-            da.ctx->CopySubresourceRegion(slot.staging.Get(), 0, 0, 0, 0, tex.Get(), 0, &box);
-            D3D11_MAPPED_SUBRESOURCE m;
-            if (SUCCEEDED(da.ctx->Map(slot.staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
-                for (UINT y = 0; y < ph; ++y) {
-                    const uint32_t* s = (const uint32_t*)((const BYTE*)m.pData + (size_t)y * m.RowPitch);
-                    uint32_t* t = &img.px[(size_t)(y + part.top - r.top) * img.w + (part.left - r.left)];
-                    CopyRowOpaque(t, s, (int)pw);
+            UINT bx0 = (UINT)std::clamp<LONG>(part.left - d.DesktopCoordinates.left, 0, (LONG)td.Width);
+            UINT by0 = (UINT)std::clamp<LONG>(part.top - d.DesktopCoordinates.top, 0, (LONG)td.Height);
+            UINT bx1 = std::min(td.Width, bx0 + pw);
+            UINT by1 = std::min(td.Height, by0 + ph);
+            if (bx1 > bx0 && by1 > by0) {
+                D3D11_BOX box{bx0, by0, 0, bx1, by1, 1};
+                da.ctx->CopySubresourceRegion(slot.staging.Get(), 0, 0, 0, 0, tex.Get(), 0, &box);
+                D3D11_MAPPED_SUBRESOURCE m{};
+                if (SUCCEEDED(da.ctx->Map(slot.staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+                    UINT copyW = bx1 - bx0, copyH = by1 - by0;
+                    for (UINT y = 0; y < copyH; ++y) {
+                        const BYTE* row = (const BYTE*)m.pData + (size_t)y * m.RowPitch;
+                        uint32_t* t = &img.px[(size_t)(y + part.top - r.top) * img.w + (part.left - r.left)];
+                        if (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+                            CopyRowOpaque(t, (const uint32_t*)row, (int)copyW);
+                        } else if (td.Format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+                            const auto* s10 = (const uint32_t*)row;
+                            for (UINT x = 0; x < copyW; ++x) {
+                                uint32_t p = s10[x];
+                                uint32_t rr = ((p & 0x3FFu) * 255u + 511u) / 1023u;
+                                uint32_t gg = (((p >> 10) & 0x3FFu) * 255u + 511u) / 1023u;
+                                uint32_t bb = (((p >> 20) & 0x3FFu) * 255u + 511u) / 1023u;
+                                t[x] = 0xFF000000u | (rr << 16) | (gg << 8) | bb;
+                            }
+                        } else {
+                            const auto* s16 = (const uint16_t*)row;
+                            for (UINT x = 0; x < copyW; ++x) {
+                                uint8_t rr = Float16ToSrgb8(s16[x * 4 + 0]);
+                                uint8_t gg = Float16ToSrgb8(s16[x * 4 + 1]);
+                                uint8_t bb = Float16ToSrgb8(s16[x * 4 + 2]);
+                                t[x] = 0xFF000000u | ((uint32_t)rr << 16) | ((uint32_t)gg << 8) | bb;
+                            }
+                        }
+                    }
+                    da.ctx->Unmap(slot.staging.Get(), 0);
+                    ok = true;
                 }
-                da.ctx->Unmap(slot.staging.Get(), 0);
-                ok = true;
             }
         }
     }
     tex.Reset();
     res.Reset();
-    dup->ReleaseFrame();
-    if (!ok || LooksBlack(img, r, part)) {
-        Log(L"capture: duplication frame empty for output at %d,%d, using GDI", d.DesktopCoordinates.left, d.DesktopCoordinates.top);
-        return Grab::Gdi;
-    }
-    return Grab::Ok;
+    slot.dup->ReleaseFrame();
+    return ok ? Grab::Ok : Grab::Gdi;
 }
 
 bool CaptureDda(RECT r, Image& img) {
@@ -230,26 +292,31 @@ bool CaptureDda(RECT r, Image& img) {
     img.h = r.bottom - r.top;
     img.px.assign((size_t)img.w * img.h, 0xFF000000u);
     std::vector<RECT> covered;
-    for (auto& da : g_dda)
+    for (auto& da : g_dda) {
         for (auto& slot : da.outputs) {
-            DXGI_OUTPUT_DESC od;
+            DXGI_OUTPUT_DESC od{};
             if (FAILED(slot.out->GetDesc(&od))) {
                 g_dda.clear();
                 return false;
             }
             covered.push_back(od.DesktopCoordinates);
-            Grab res = GrabOutput(da, slot, r, img);
+            Grab res = GrabOutput(da, slot, r, od, img);
             if (res == Grab::DeviceLost) {
                 g_dda.clear();  // topology/device changed: rebuild next time, use GDI now
                 return false;
             }
             if (res == Grab::Gdi) {
-                DXGI_OUTPUT_DESC d;
-                slot.out->GetDesc(&d);
                 RECT part;
-                if (IntersectRect(&part, &r, &d.DesktopCoordinates)) GdiGrabInto(img, r, part);
+                if (IntersectRect(&part, &r, &od.DesktopCoordinates)) GdiGrabInto(img, r, part);
             }
         }
+        // Release pinned host staging buffers immediately after the grab so idle RAM stays near 0!
+        for (auto& slot : da.outputs) {
+            slot.staging.Reset();
+            slot.stagingW = slot.stagingH = 0;
+        }
+        da.ctx->Flush();
+    }
     // Monitors no duplication output covers (driver without DDA support): GDI.
     struct Ctx { std::vector<RECT>* covered; Image* img; RECT r; } ctx{&covered, &img, r};
     EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR, HDC, LPRECT mr, LPARAM lp) -> BOOL {
@@ -263,31 +330,49 @@ bool CaptureDda(RECT r, Image& img) {
     return true;
 }
 
-// Draws the cursor onto an already captured image via a small GDI patch.
+// Draws the cursor onto an already captured image via a small bounds-checked GDI patch.
 void OverlayCursor(Image& img, RECT r) {
     CURSORINFO ci{sizeof(ci)};
-    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING)) return;
-    const int S = 128;
-    RECT patch{ci.ptScreenPos.x - S / 2 - r.left, ci.ptScreenPos.y - S / 2 - r.top, 0, 0};
-    patch.right = patch.left + S;
-    patch.bottom = patch.top + S;
+    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) return;
+    ICONINFO ii{};
+    if (!GetIconInfo(ci.hCursor, &ii)) return;
+    BITMAP bm{};
+    int cw = 64, ch = 64;
+    if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm)) {
+        cw = std::max(32, (int)bm.bmWidth);
+        ch = std::max(32, (int)bm.bmHeight);
+    } else if (ii.hbmMask && GetObjectW(ii.hbmMask, sizeof(bm), &bm)) {
+        cw = std::max(32, (int)bm.bmWidth);
+        ch = std::max(32, (int)(bm.bmHeight / 2));
+    }
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    cw = std::min(cw + 16, 256);
+    ch = std::min(ch + 16, 256);
+
+    RECT curScreen{ci.ptScreenPos.x - (int)ii.xHotspot, ci.ptScreenPos.y - (int)ii.yHotspot,
+                   ci.ptScreenPos.x - (int)ii.xHotspot + cw, ci.ptScreenPos.y - (int)ii.yHotspot + ch};
+    RECT inter{};
+    if (!IntersectRect(&inter, &curScreen, &r)) return;
+
+    RECT patch{curScreen.left - r.left, curScreen.top - r.top, curScreen.right - r.left, curScreen.bottom - r.top};
     void* bits = nullptr;
-    HBITMAP bmp = CreateDib(S, S, &bits);
+    HBITMAP bmp = CreateDib(cw, ch, &bits);
     if (!bmp || !bits) { if (bmp) DeleteObject(bmp); return; }
     auto* p = (uint32_t*)bits;
-    for (int y = 0; y < S; ++y)
-        for (int x = 0; x < S; ++x) {
+    for (int y = 0; y < ch; ++y)
+        for (int x = 0; x < cw; ++x) {
             int ix = patch.left + x, iy = patch.top + y;
-            p[y * S + x] = (ix >= 0 && iy >= 0 && ix < img.w && iy < img.h) ? img.px[(size_t)iy * img.w + ix] : 0;
+            p[y * cw + x] = (ix >= 0 && iy >= 0 && ix < img.w && iy < img.h) ? img.px[(size_t)iy * img.w + ix] : 0;
         }
     HDC mem = CreateCompatibleDC(nullptr);
     HGDIOBJ old = SelectObject(mem, bmp);
-    DrawCursor(mem, {ci.ptScreenPos.x - S / 2, ci.ptScreenPos.y - S / 2});
+    DrawIconEx(mem, 0, 0, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
     GdiFlush();
-    for (int y = 0; y < S; ++y)
-        for (int x = 0; x < S; ++x) {
+    for (int y = 0; y < ch; ++y)
+        for (int x = 0; x < cw; ++x) {
             int ix = patch.left + x, iy = patch.top + y;
-            if (ix >= 0 && iy >= 0 && ix < img.w && iy < img.h) img.px[(size_t)iy * img.w + ix] = p[y * S + x] | 0xFF000000u;
+            if (ix >= 0 && iy >= 0 && ix < img.w && iy < img.h) img.px[(size_t)iy * img.w + ix] = p[y * cw + x] | 0xFF000000u;
         }
     SelectObject(mem, old);
     DeleteDC(mem);
@@ -295,6 +380,25 @@ void OverlayCursor(Image& img, RECT r) {
 }
 
 }  // namespace
+
+void ReleaseCaptureStaging() {
+    for (auto& da : g_dda) {
+        for (auto& slot : da.outputs) {
+            slot.staging.Reset();
+            slot.stagingW = slot.stagingH = 0;
+            slot.dup.Reset();
+        }
+        if (da.ctx) {
+            da.ctx->ClearState();
+            da.ctx->Flush();
+        }
+    }
+}
+
+void ShutdownCaptureDda() {
+    g_dda.clear();
+    g_ddaFactory.Reset();
+}
 
 Image CaptureRect(RECT r, bool cursor) {
     Image img;
@@ -306,10 +410,15 @@ Image CaptureRect(RECT r, bool cursor) {
     }
     img = {};
     Log(L"capture: DDA unavailable, using GDI");
+    HDC screen = GetDC(nullptr);
+    if (!screen) return img;
     void* bits = nullptr;
     HBITMAP bmp = CreateDib(w, h, &bits);
-    if (!bmp) return img;
-    HDC screen = GetDC(nullptr);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        ReleaseDC(nullptr, screen);
+        return img;
+    }
     HDC mem = CreateCompatibleDC(screen);
     HGDIOBJ old = SelectObject(mem, bmp);
     BitBlt(mem, 0, 0, w, h, screen, r.left, r.top, SRCCOPY);

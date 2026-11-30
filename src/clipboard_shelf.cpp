@@ -169,7 +169,8 @@ struct Temporary {
     ~Temporary() {
         guard.close();
         if (published || path.empty()) return;
-        Handle file(CreateFileW(Native(path).c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        Handle file(CreateFileW(Native(path).c_str(), DELETE | FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
         BY_HANDLE_FILE_INFORMATION current{};
         if (file && GetFileInformationByHandle(file.value, &current) && current.dwVolumeSerialNumber == identity.dwVolumeSerialNumber &&
             current.nFileIndexHigh == identity.nFileIndexHigh && current.nFileIndexLow == identity.nFileIndexLow) {
@@ -182,7 +183,8 @@ bool Reserve(const std::wstring& dir, Temporary& temp) {
     static std::atomic<unsigned long long> serial{0};
     for (int i = 0; i < 100; ++i) {
         temp.path = dir + L"\\.zipshot-shelf-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(++serial) + L".tmp";
-        temp.guard.value = CreateFileW(Native(temp.path).c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        temp.guard.value = CreateFileW(Native(temp.path).c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (temp.guard) return GetFileInformationByHandle(temp.guard.value, &temp.identity) != FALSE;
         DWORD code = GetLastError();
         if (code != ERROR_ALREADY_EXISTS && code != ERROR_FILE_EXISTS) { temp.path.clear(); return false; }
@@ -195,9 +197,10 @@ std::wstring SafeName(std::wstring name) {
     size_t dot = name.find_last_of(L'.');
     std::wstring ext = dot == std::wstring::npos ? L"" : name.substr(dot);
     std::wstring stem = dot == std::wstring::npos ? name : name.substr(0, dot);
-    if (stem.empty()) stem = L"Clipboard";
-    if (stem.size() > 140) stem.resize(140);
+    if (stem.size() > 120) stem.resize(120);
     if (!stem.empty() && stem.back() >= 0xD800 && stem.back() <= 0xDBFF) stem.pop_back();
+    while (!stem.empty() && (stem.back() == L'.' || stem.back() == L' ')) stem.pop_back();
+    if (stem.empty()) stem = L"Clipboard";
     std::wstring device = stem.substr(0, stem.find(L'.'));
     if (!_wcsicmp(device.c_str(), L"CON") || !_wcsicmp(device.c_str(), L"PRN") || !_wcsicmp(device.c_str(), L"AUX") || !_wcsicmp(device.c_str(), L"NUL") ||
         (device.size() == 4 && (!_wcsnicmp(device.c_str(), L"COM", 3) || !_wcsnicmp(device.c_str(), L"LPT", 3)) && device[3] >= L'1' && device[3] <= L'9')) stem.insert(stem.begin(), L'_');
@@ -253,7 +256,7 @@ bool IsShelfPath(const std::wstring& path) {
 bool ReadClipboard(HWND owner, Payload& out, std::wstring& error) {
     out = {}; error.clear();
     try {
-        std::array<std::vector<BYTE>, 3> images;
+        std::vector<BYTE> pngBlob, dibV5Blob, dibBlob;
         {
             bool opened = false;
             for (int i = 0; i < 5 && !opened; ++i) { opened = OpenClipboard(owner) != FALSE; if (!opened) Sleep(10); }
@@ -276,11 +279,17 @@ bool ReadClipboard(HWND owner, Payload& out, std::wstring& error) {
                 if (!out.files.empty()) return true;
                 if (count) { if (error.empty()) error = Tr(L"Не удалось прочитать файлы буфера обмена.", L"Could not read the clipboard files."); return false; }
             }
+            // Only snapshot ONE format inside the lock (prefer compressed PNG -> avoids forcing Windows to synthesize
+            // two redundant 32bpp HGLOBAL bitmaps up to 500+ MB!).
             UINT png = RegisterClipboardFormatW(L"PNG");
-            if (png) Snapshot(png, images[0]);
-            Snapshot(CF_DIBV5, images[1]); Snapshot(CF_DIB, images[2]);
+            if (png && IsClipboardFormatAvailable(png)) Snapshot(png, pngBlob);
+            if (pngBlob.empty() && IsClipboardFormatAvailable(CF_DIBV5)) Snapshot(CF_DIBV5, dibV5Blob);
+            if (pngBlob.empty() && dibV5Blob.empty() && IsClipboardFormatAvailable(CF_DIB)) Snapshot(CF_DIB, dibBlob);
         }  // Close before WIC decoding or any file IO.
-        if (Decode(images[0], out.image) || DecodeDib(images[1], out.image) || DecodeDib(images[2], out.image)) return true;
+        if ((!pngBlob.empty() && Decode(pngBlob, out.image)) ||
+            (!dibV5Blob.empty() && DecodeDib(dibV5Blob, out.image)) ||
+            (!dibBlob.empty() && DecodeDib(dibBlob, out.image)))
+            return true;
         error = Tr(L"В буфере обмена нет поддерживаемого изображения или файла.", L"Clipboard contains no supported image or file.");
     } catch (...) { out = {}; error = Tr(L"Не удалось прочитать изображение из буфера обмена.", L"Could not read the clipboard image."); }
     return false;

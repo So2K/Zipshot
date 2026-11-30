@@ -12,3 +12,5 @@ enum SettingsTab {
 };
 
 void OpenSettingsDialog(SettingsTab initialTab = ST_General);
+bool SettingsDialogTryCaptureKey(unsigned mods, unsigned vk);
+void SettingsDialogRefresh();
