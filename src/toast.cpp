@@ -129,24 +129,27 @@ LRESULT CALLBACK ToastProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SetCapture(h);
         return 0;
     case WM_LBUTTONUP: {
-        ReleaseCapture();
-        if (!t->armed) return 0;
+        if (!t->armed) {
+            ReleaseCapture();
+            return 0;
+        }
         t->armed = false;
+        ReleaseCapture();
         bool isImg = t->isImage;
         ImagePtr unsaved = t->unsavedImg;
         std::wstring path = t->path;
         DestroyWindow(h);
-        if (isImg) {
-            if (unsaved) {
-                OpenEditor(unsaved, path);
-            } else if (!path.empty()) {
-                auto loaded = std::make_shared<Image>();
-                if (LoadImageFile(path, *loaded)) OpenEditor(loaded, path);
-                else ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (!path.empty()) {
+            bool opened = false;
+            if (IsProcessElevated()) {
+                // Elevated processes cannot activate UWP/Store apps (Photos, Media Player) via direct ShellExecuteW("open");
+                // routing through explorer.exe delegates to the user's normal-privilege desktop shell.
+                std::wstring arg = L"\"" + path + L"\"";
+                opened = (INT_PTR)ShellExecuteW(nullptr, nullptr, L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL) > 32;
             }
-        } else if (!path.empty()) {
-            if (IsVideoFile(path)) OpenVideoEditor(path);
-            else ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            if (!opened) ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        } else if (isImg && unsaved) {
+            OpenEditor(unsaved, path);
         }
         return 0;
     }

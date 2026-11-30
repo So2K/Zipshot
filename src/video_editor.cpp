@@ -1028,7 +1028,14 @@ LRESULT CALLBACK VideoEditorProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             else if (btn == B_ResetCrop) { ve->cropL = ve->cropT = 0; ve->cropR = ve->cropB = 1; InvalidateRect(h, nullptr, FALSE); }
             else if (btn == B_SetIn) { ve->trimIn = std::min(ve->playhead, std::max(0.0, ve->trimOut - 0.1)); InvalidateRect(h, nullptr, FALSE); }
             else if (btn == B_SetOut) { ve->trimOut = std::max(ve->playhead, std::min(ve->meta.duration, ve->trimIn + 0.1)); InvalidateRect(h, nullptr, FALSE); }
-            else if (btn == B_OpenPlayer) ShellExecuteW(h, L"open", ve->path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            else if (btn == B_OpenPlayer) {
+                bool opened = false;
+                if (IsProcessElevated()) {
+                    std::wstring arg = L"\"" + ve->path + L"\"";
+                    opened = (INT_PTR)ShellExecuteW(nullptr, nullptr, L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL) > 32;
+                }
+                if (!opened) ShellExecuteW(h, L"open", ve->path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
             else if (btn == B_SaveCopy) ve->StartExport(false);
             else if (btn == B_Replace) ve->StartExport(true);
             return 0;

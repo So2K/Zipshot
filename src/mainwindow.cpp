@@ -1220,7 +1220,15 @@ const Entry* Selected() {
     return g_mw->sel >= 0 && g_mw->sel < (int)g_mw->files.size() ? &g_mw->files[g_mw->sel] : nullptr;
 }
 
-void ShellOpen(const std::wstring& path) { ShellExecuteW(g_mw->hwnd, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+void ShellOpen(const std::wstring& path) {
+    if (path.empty()) return;
+    if (IsProcessElevated()) {
+        std::wstring arg = L"\"" + path + L"\"";
+        if ((INT_PTR)ShellExecuteW(nullptr, nullptr, L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL) > 32)
+            return;
+    }
+    ShellExecuteW(g_mw ? g_mw->hwnd : nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
 
 void OpenInEditor(const std::wstring& path) {
     if (IsVideoFile(path)) {
@@ -1233,8 +1241,7 @@ void OpenInEditor(const std::wstring& path) {
 }
 
 void OpenEntry(const Entry& e) {
-    if (e.kind == K_Image) OpenInEditor(e.path);
-    else ShellOpen(e.path);
+    ShellOpen(e.path);
 }
 
 void CopyImage(const std::wstring& path) {
@@ -1490,7 +1497,7 @@ HMENU BuildTileMenu(const Entry& e, bool multi) {
                                    L")\tDelete"
                              : Tr(L"Удалить\tDelete", L"Delete\tDelete");
     AppendMenuW(m, MF_STRING, M_Delete, del.c_str());
-    SetMenuDefaultItem(m, multi && PickedImages().size() >= 2 ? M_Combine : e.kind == K_Image ? M_Editor : M_Open, FALSE);
+    SetMenuDefaultItem(m, multi && PickedImages().size() >= 2 ? M_Combine : M_Open, FALSE);
     return m;
 }
 

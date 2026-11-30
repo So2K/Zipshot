@@ -202,6 +202,7 @@ std::vector<HotkeyInfo> HotkeyStatus() {
 void RunCommand(int) { ++test::forbiddenCalls; }
 bool AutostartEnabled() { return false; }
 void SetAutostart(bool) { ++test::forbiddenCalls; }
+bool IsProcessElevated() { return false; }
 std::wstring ZipshotIni() { return test::root + L"\\test-settings.ini"; }
 void EnsureUnicodeIni() {}
 bool LoadImageFile(const std::wstring&, Image&) { return false; }
