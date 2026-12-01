@@ -162,10 +162,22 @@ void UpdateLowLevelHook(bool forceRestart = false) {
             g_llThreadId.store(GetCurrentThreadId());
             g_llActive.store(true);
             r.set_value(true);
+            // Seamlessly re-install WH_KEYBOARD_LL every 15s (install new before removing old -> zero gap)
+            // so Zipshot stays at the top of the LIFO hook chain even after games or admin tools launch later.
+            UINT_PTR rehookTimer = SetTimer(nullptr, 0, 15000, nullptr);
             while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                if (msg.message == WM_TIMER && msg.wParam == rehookTimer) {
+                    if (HHOOK fresh = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyProc, g_inst, 0)) {
+                        HHOOK prev = g_llHookHandle;
+                        g_llHookHandle = fresh;
+                        if (prev) UnhookWindowsHookEx(prev);
+                    }
+                    continue;
+                }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            if (rehookTimer) KillTimer(nullptr, rehookTimer);
             UnhookWindowsHookEx(g_llHookHandle);
             g_llHookHandle = nullptr;
             g_llActive.store(false);

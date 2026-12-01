@@ -394,9 +394,18 @@ bool SelectRegion(const Image& screen, RECT vs, RECT& out, bool forRecording) {
                              o.W, o.H, nullptr, nullptr, g_inst, &o);
     if (!o.hwnd) return false;
     o.lastDirty = o.DirtyRects();
+    SetWindowPos(o.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     ShowWindow(o.hwnd, SW_SHOW);
-    SetForegroundWindow(o.hwnd);
-    SetFocus(o.hwnd);
+    {
+        HWND fg = GetForegroundWindow();
+        DWORD curTid = GetCurrentThreadId();
+        DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        bool attached = (fgTid && fgTid != curTid) ? (AttachThreadInput(curTid, fgTid, TRUE) != FALSE) : false;
+        BringWindowToTop(o.hwnd);
+        SetForegroundWindow(o.hwnd);
+        SetFocus(o.hwnd);
+        if (attached) AttachThreadInput(curTid, fgTid, FALSE);
+    }
     UpdateWindow(o.hwnd);
     QueryPerformanceCounter(&t1);
     Log(L"overlay: shown in %.1f ms", (t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart);
