@@ -40,7 +40,7 @@ const COLORREF kBg = RGB(39, 39, 39), kLightBg = RGB(46, 46, 46), kDarkBg = RGB(
                kHover = RGB(51, 51, 51), kAccent = RGB(0, 138, 255), kOk = RGB(80, 190, 80), kFail = RGB(222, 62, 62),
                kTile = RGB(46, 46, 46), kTileHover = RGB(56, 56, 56), kTileSel = RGB(52, 60, 70), kScroll = RGB(110, 110, 110);
 
-enum Act { A_None, A_Capture, A_AfterCapture, A_AppSettings, A_Settings, A_Hotkeys, A_Folder, A_About };
+enum Act { A_None, A_Capture, A_AfterCapture, A_AppSettings, A_Settings, A_Hotkeys, A_Folder, A_Update, A_About };
 struct Item { const wchar_t* ru; const wchar_t* en; int icon; bool sub; Act act; };  // ru == nullptr: separator
 const Item kItems[] = {
     {L"Захват", L"Capture", 200, true, A_Capture},
@@ -65,7 +65,7 @@ const Item kItems[] = {
     {L"Отладка", L"Debug", 215, true, A_None},
     {L"Пожертвовать...", L"Donate...", 216, false, A_None},
     {L"Подписаться на @ShareX...", L"Follow @ShareX...", 217, false, A_None},
-    {L"Discord...", L"Discord...", 218, false, A_None},
+    {L"Обновления", L"Updates", 201, false, A_Update},
     {L"О программе...", L"About...", 219, false, A_About},
 };
 constexpr int kNumItems = (int)(sizeof(kItems) / sizeof(kItems[0]));
@@ -920,6 +920,50 @@ void PaintMenu(HDC dc, HDC mem) {
             continue;
         }
         bool on = Enabled(it);
+        if (it.act == A_Update) {
+            bool dl = updater::Downloading();
+            bool ready = updater::ReadyToApply() && !dl;
+            bool has = updater::HasUpdate() && !dl;
+            bool chk = updater::Checking();
+            RECT pill{r.left + S(4), r.top + S(1), r.right - S(5), r.bottom - S(1)};
+            bool hot = (i == g_mw->hover || i == g_mw->pressed);
+            if (ready || has || dl) {
+                COLORREF bg = ready ? (hot ? RGB(48, 172, 96) : RGB(36, 146, 78))
+                                    : (hot ? RGB(26, 152, 255) : kAccent);
+                SetDCBrushColor(dc, bg);
+                SetDCPenColor(dc, ready ? RGB(64, 198, 114) : RGB(40, 162, 255));
+                HGDIOBJ ob = SelectObject(dc, GetStockObject(DC_BRUSH)), op = SelectObject(dc, GetStockObject(DC_PEN));
+                RoundRect(dc, pill.left, pill.top, pill.right, pill.bottom, S(5), S(5));
+                SelectObject(dc, ob);
+                SelectObject(dc, op);
+            } else if (hot) {
+                RECT h{r.left + S(2), r.top, r.right - S(2), r.bottom};
+                Fill(dc, h, kHover);
+            }
+            DrawIcon(dc, mem, it.icon, true, S(kIconX), r.top + (r.bottom - r.top - S(16)) / 2);
+            std::wstring label;
+            if (dl) label = std::wstring(Tr(L"Загрузка ", L"Updating ")) + std::to_wstring((int)(updater::Progress() * 100)) + L"%";
+            else if (ready) label = std::wstring(Tr(L"↑ Установить v", L"↑ Install v")) + updater::AvailableVersion();
+            else if (has) label = std::wstring(Tr(L"New update v", L"New update v")) + updater::AvailableVersion();
+            else if (chk) label = Tr(L"Проверка...", L"Checking...");
+            else label = Text(it);
+
+            SetTextColor(dc, (ready || has || dl) ? RGB(255, 255, 255) : kText);
+            RECT tr{S(kIconX + 16 + kTextGap), r.top, r.right - S(8), r.bottom};
+            DrawTextW(dc, label.c_str(), -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
+            if (!dl && !ready && !has && !chk) {
+                std::wstring ver = std::wstring(L"v") + updater::kAppVersion;
+                SetTextColor(dc, kTextOff);
+                DrawTextW(dc, ver.c_str(), -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+            }
+            if (dl) {
+                RECT track{pill.left + S(6), pill.bottom - S(4), pill.right - S(6), pill.bottom - S(2)};
+                int barW = (int)((track.right - track.left) * std::clamp(updater::Progress(), 0.0, 1.0));
+                Fill(dc, track, RGB(0, 82, 168));
+                if (barW > 0) Fill(dc, {track.left, track.top, track.left + barW, track.bottom}, RGB(255, 255, 255));
+            }
+            continue;
+        }
         if (on && (i == g_mw->hover || i == g_mw->open)) {
             RECT h{r.left + S(2), r.top, r.right - S(2), r.bottom};
             Fill(dc, h, kHover);
@@ -1642,6 +1686,10 @@ void Activate(int i) {
     case A_Settings: OpenSettingsDialog(ST_Capture); break;
     case A_Folder: RunCommand(C_Folder); break;
     case A_Hotkeys: OpenSettingsDialog(ST_Hotkeys); break;
+    case A_Update:
+        if ((updater::HasUpdate() || updater::ReadyToApply()) && !updater::Downloading()) RunCommand(C_InstallUpdate);
+        else if (!updater::Checking() && !updater::Downloading()) RunCommand(C_CheckUpdate);
+        break;
     case A_About: {
         std::wstring about = std::wstring(L"Zipshot ") + updater::kAppVersion +
             Tr(L" — нативная замена ShareX\n\n"
