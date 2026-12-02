@@ -14,6 +14,7 @@ std::wstring ExeDir() { return L"."; }
 void MainWindowRefresh() {}
 void PlayUiSound(Sound) {}
 void RunCommand(int) {}
+bool GetSettingBool(const wchar_t*, bool def) { return def; }
 
 #include "../src/updater.cpp"
 
@@ -90,6 +91,17 @@ int wmain() {
     Check(updater::FormatBytes(512) == L"512 B", "FormatBytes formats bytes");
     Check(updater::FormatBytes(2048) == L"2 KB", "FormatBytes formats kilobytes");
     Check(updater::FormatBytes(2 * 1024 * 1024) == L"2.0 MB", "FormatBytes formats megabytes");
+
+    const std::string html =
+        "<ul><li><a href=\"/So2K/Zipshot/releases/download/v1.5.0/Zipshot-1.5.0-Portable-win-x64.zip\">zip</a></li>"
+        "<li><a href=\"/So2K/Zipshot/releases/download/v1.5.0/zipshot.exe\">exe</a></li>"
+        "<li><a href=\"/So2K/Zipshot/releases/download/v1.5.0/SHA256SUMS.txt\">sums</a></li></ul>";
+    Check(updater::ParseExpandedAssetsHtml(L"v1.5.0", html, info) &&
+          info.version == L"1.5.0" &&
+          info.kind == updater::AssetKind::StandaloneExe &&
+          info.downloadUrl == L"https://github.com/So2K/Zipshot/releases/download/v1.5.0/zipshot.exe" &&
+          info.sha256Url == L"https://github.com/So2K/Zipshot/releases/download/v1.5.0/SHA256SUMS.txt",
+          "expanded_assets HTML parser selects zipshot.exe and SHA256SUMS without API");
 
     std::printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;

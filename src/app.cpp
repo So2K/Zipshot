@@ -8,6 +8,10 @@
 #include "settings_dialog.h"
 #include "gpu_recorder.h"
 #include <ole2.h>
+#include <comdef.h>
+#include <taskschd.h>
+#include <wrl/client.h>
+#pragma comment(lib, "comsuppw.lib")
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -29,6 +33,7 @@ namespace {
 
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT WM_RUN = WM_APP + 2;
+constexpr UINT WM_HOOK_HOTKEY = WM_APP + 3;
 constexpr wchar_t kMainClass[] = L"ZipshotMain";
 
 
@@ -49,7 +54,7 @@ UINT g_taskbarCreated;
 constexpr UINT_PTR kTrayClickTimer = 7;
 constexpr UINT_PTR kQuitAfterSaveTimer = 8;
 constexpr UINT_PTR kUpdateCheckTimer = 9;
-bool g_quitAfterSave = false;
+std::atomic_bool g_quitAfterSave{false};
 bool g_trayDouble = false;
 NOTIFYICONDATAW g_nid{};
 std::wstring g_failedHotkeys;
@@ -58,13 +63,10 @@ bool g_testMode = false;
 std::atomic_uint g_stillJobs{0};
 uint64_t g_clipboardCaptureEpoch = 0;  // UI-thread capture ordering, not a global clipboard monitor.
 
-struct Bound { int cmd; UINT mods, vk; bool ok; const Job* job; };
+struct Bound { int cmd; UINT mods, vk; bool ok; const Job* job; bool registered = false; };
 std::vector<Bound> g_bound;  // RegisterHotKey id = index + 1
-DWORD g_lastHkTick = 0;
-int g_lastHkCmd = 0;
 
-// Dedicated WH_KEYBOARD_LL background thread: completely immune to UI-thread stalls & silent win32k eviction!
-struct LlBinding { size_t id; UINT mods, vk; };
+struct LlBinding { int cmd; UINT mods, vk; bool registered; };
 std::mutex g_llMu;
 std::vector<LlBinding> g_llBindings;
 std::thread g_llThread;
@@ -72,6 +74,7 @@ std::atomic<DWORD> g_llThreadId{0};
 std::atomic_bool g_llActive{false};
 HHOOK g_llHookHandle = nullptr;
 bool g_llKeyDown[256]{};
+bool g_llConsumed[256]{};
 
 UINT ReadAsyncMods() {
     UINT mods = 0;
@@ -89,33 +92,36 @@ LRESULT CALLBACK LowLevelKeyProc(int code, WPARAM wp, LPARAM lp) {
             const UINT vk = kb->vkCode;
             const bool isDown = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
             const bool isUp = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
-            // Some keyboards only emit key-up for PrintScreen (VK_SNAPSHOT); handle both cleanly without auto-repeat!
-            bool trigger = false;
+            const bool wasDown = g_llKeyDown[vk];
             if (isDown) {
-                if (!g_llKeyDown[vk]) {
-                    g_llKeyDown[vk] = true;
-                    trigger = true;
-                }
+                g_llKeyDown[vk] = true;
+                if (wasDown && g_llConsumed[vk]) return 1;
             } else if (isUp) {
-                if (vk == VK_SNAPSHOT && !g_llKeyDown[vk]) trigger = true;
                 g_llKeyDown[vk] = false;
+                if (g_llConsumed[vk]) {
+                    g_llConsumed[vk] = false;
+                    return 1;
+                }
             }
-            if (trigger) {
+            // Some keyboards only deliver PrintScreen's release.
+            const bool releaseOnly = isUp && vk == VK_SNAPSHOT && !wasDown;
+            if ((isDown && !wasDown) || releaseOnly) {
                 UINT mods = ReadAsyncMods();
-                // Allow Settings dialog interactive hotkey capture (catches PrintScreen & Win+... before Explorer!).
-                if (SettingsDialogTryCaptureKey(mods, vk)) return 1;
-
-                DWORD fgPid = 0;
-                HWND fg = GetForegroundWindow();
-                if (fg) GetWindowThreadProcessId(fg, &fgPid);
-                if (fgPid != GetCurrentProcessId()) {
+                bool consumed = SettingsDialogTryCaptureKey(mods, vk);
+                if (!consumed) {
                     std::lock_guard<std::mutex> lk(g_llMu);
                     for (const LlBinding& b : g_llBindings) {
                         if (b.vk == vk && b.mods == mods) {
-                            PostMessageW(g_main, WM_HOTKEY, (WPARAM)b.id, 0);
-                            return 1;
+                            // Native WM_HOTKEY delivery grants foreground activation to the recipient.
+                            if (!b.registered || releaseOnly)
+                                consumed = PostMessageW(g_main, WM_HOOK_HOTKEY, b.cmd, MAKELPARAM(mods, vk)) != FALSE;
+                            break;
                         }
                     }
+                }
+                if (consumed) {
+                    g_llConsumed[vk] = isDown;
+                    return 1;
                 }
             }
         }
@@ -134,8 +140,8 @@ void UpdateLowLevelHook(bool forceRestart = false) {
     {
         std::lock_guard<std::mutex> lk(g_llMu);
         g_llBindings.clear();
-        for (size_t i = 0; i < g_bound.size(); ++i)
-            g_llBindings.push_back({i + 1, g_bound[i].mods, g_bound[i].vk});
+        for (const auto& b : g_bound)
+            g_llBindings.push_back({b.cmd, b.mods, b.vk, b.registered});
     }
     bool want = !g_testMode && GetSettingBool(L"LowLevelHotkeys", true) && !g_bound.empty();
     if (!want) {
@@ -154,6 +160,7 @@ void UpdateLowLevelHook(bool forceRestart = false) {
             MSG msg{};
             PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);  // Ensure message queue exists
             memset(g_llKeyDown, 0, sizeof(g_llKeyDown));
+            memset(g_llConsumed, 0, sizeof(g_llConsumed));
             g_llHookHandle = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyProc, g_inst, 0);
             if (!g_llHookHandle) {
                 r.set_value(false);
@@ -191,24 +198,85 @@ void UpdateLowLevelHook(bool forceRestart = false) {
     }
 }
 
-bool RunHiddenExitCode(const std::wstring& cmdline, DWORD& outCode) {
-    std::wstring cmd = cmdline;
-    STARTUPINFOW si{sizeof(si)};
-    PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
-        return false;
-    DWORD w = WaitForSingleObject(pi.hProcess, 8000);
-    if (w != WAIT_OBJECT_0) {
-        TerminateProcess(pi.hProcess, 1);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-        return false;
+enum class LoginTaskAction { Query, Enable, Disable };
+
+HRESULT AccessLoginTask(LoginTaskAction action) {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ITaskService> service;
+    HRESULT hr = CoCreateInstance(__uuidof(TaskScheduler), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&service));
+    if (FAILED(hr)) return hr;
+    VARIANT empty{};
+    if (FAILED(hr = service->Connect(empty, empty, empty, empty))) return hr;
+    ComPtr<ITaskFolder> folder;
+    if (FAILED(hr = service->GetFolder(_bstr_t(L"\\"), &folder))) return hr;
+    _bstr_t name(L"ZipshotElevated");
+    if (action == LoginTaskAction::Disable) {
+        hr = folder->DeleteTask(name, 0);
+        return hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ? S_OK : hr;
     }
-    outCode = 1;
-    GetExitCodeProcess(pi.hProcess, &outCode);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    return true;
+    ComPtr<IRegisteredTask> registered;
+    if (action == LoginTaskAction::Query) {
+        if (FAILED(hr = folder->GetTask(name, &registered))) return hr;
+        VARIANT_BOOL enabled = VARIANT_FALSE;
+        if (FAILED(hr = registered->get_Enabled(&enabled))) return hr;
+        return enabled == VARIANT_TRUE ? S_OK : S_FALSE;
+    }
+
+    wchar_t exe[MAX_PATH];
+    DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (!len || len >= MAX_PATH) return HRESULT_FROM_WIN32(ERROR_BAD_PATHNAME);
+    _bstr_t user, domain;
+    if (FAILED(hr = service->get_ConnectedUser(user.GetAddress()))) return hr;
+    if (FAILED(hr = service->get_ConnectedDomain(domain.GetAddress()))) return hr;
+    _bstr_t account = domain.length() ? domain + L"\\" + user : user;
+
+    ComPtr<ITaskDefinition> task;
+    if (FAILED(hr = service->NewTask(0, &task))) return hr;
+    ComPtr<IPrincipal> principal;
+    if (FAILED(hr = task->get_Principal(&principal))) return hr;
+    if (FAILED(hr = principal->put_UserId(account))) return hr;
+    if (FAILED(hr = principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN))) return hr;
+    if (FAILED(hr = principal->put_RunLevel(TASK_RUNLEVEL_HIGHEST))) return hr;
+
+    ComPtr<ITriggerCollection> triggers;
+    ComPtr<ITrigger> trigger;
+    ComPtr<ILogonTrigger> logon;
+    if (FAILED(hr = task->get_Triggers(&triggers))) return hr;
+    if (FAILED(hr = triggers->Create(TASK_TRIGGER_LOGON, &trigger))) return hr;
+    if (FAILED(hr = trigger.As(&logon))) return hr;
+    if (FAILED(hr = logon->put_UserId(account))) return hr;
+
+    ComPtr<IActionCollection> actions;
+    ComPtr<IAction> taskAction;
+    ComPtr<IExecAction> exec;
+    if (FAILED(hr = task->get_Actions(&actions))) return hr;
+    if (FAILED(hr = actions->Create(TASK_ACTION_EXEC, &taskAction))) return hr;
+    if (FAILED(hr = taskAction.As(&exec))) return hr;
+    if (FAILED(hr = exec->put_Path(_bstr_t(exe)))) return hr;
+
+    ComPtr<ITaskSettings> settings;
+    if (FAILED(hr = task->get_Settings(&settings))) return hr;
+    if (FAILED(hr = settings->put_DisallowStartIfOnBatteries(VARIANT_FALSE))) return hr;
+    if (FAILED(hr = settings->put_StopIfGoingOnBatteries(VARIANT_FALSE))) return hr;
+    if (FAILED(hr = settings->put_ExecutionTimeLimit(_bstr_t(L"PT0S")))) return hr;
+    if (FAILED(hr = settings->put_RestartInterval(_bstr_t(L"PT1M")))) return hr;
+    if (FAILED(hr = settings->put_RestartCount(3))) return hr;
+    return folder->RegisterTaskDefinition(name, task.Get(), TASK_CREATE_OR_UPDATE, _variant_t(account),
+                                          empty, TASK_LOGON_INTERACTIVE_TOKEN, empty, &registered);
+}
+
+HRESULT LoginTask(LoginTaskAction action) {
+    // Called both before the UI initializes OLE and from the settings-query worker.
+    HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(init) && init != RPC_E_CHANGED_MODE) return init;
+    HRESULT hr;
+    try {
+        hr = AccessLoginTask(action);
+    } catch (const _com_error& e) {
+        hr = e.Error();
+    }
+    if (SUCCEEDED(init)) CoUninitialize();
+    return hr;
 }
 
 void RestartAsAdmin() {
@@ -434,7 +502,8 @@ void RegisterHotkeys() {
     }
     for (size_t i = 0; i < g_bound.size(); ++i) {
         Bound& b = g_bound[i];
-        b.ok = RegisterHotKey(g_main, (int)i + 1, b.mods | MOD_NOREPEAT, b.vk) != 0;
+        b.registered = RegisterHotKey(g_main, (int)i + 1, b.mods | MOD_NOREPEAT, b.vk) != 0;
+        b.ok = b.registered;
         if (!b.ok) {
             if (!g_failedHotkeys.empty()) g_failedHotkeys += L", ";
             g_failedHotkeys += HotkeyDisplayText(b.mods, b.vk);
@@ -704,12 +773,18 @@ LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_HOTKEY:
         if (g_quitAfterSave) return 0;
         if (w >= 1 && w <= g_bound.size()) {
-            int cmd = g_bound[w - 1].cmd;
-            DWORD now = GetTickCount();
-            if (cmd == g_lastHkCmd && now - g_lastHkTick < 150) return 0;
-            g_lastHkCmd = cmd;
-            g_lastHkTick = now;
-            Run(cmd);
+            const auto& b = g_bound[w - 1];
+            if (b.registered && b.mods == LOWORD(l) && b.vk == HIWORD(l)) Run(b.cmd);
+        }
+        return 0;
+    case WM_HOOK_HOTKEY:
+        if (!g_quitAfterSave) {
+            for (const auto& b : g_bound) {
+                if (b.cmd == (int)w && b.mods == LOWORD(l) && b.vk == HIWORD(l)) {
+                    Run(b.cmd);
+                    break;
+                }
+            }
         }
         return 0;
     case WM_TRAY:
@@ -741,8 +816,9 @@ LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (w == kUpdateCheckTimer) {
-            KillTimer(h, kUpdateCheckTimer);
-            if (!g_quitAfterSave && GetSettingBool(L"AutoUpdate", true)) updater::Check(false);
+            // Periodic FluxCord-style silent check every 30 minutes (rate-limit-free web redirect!).
+            SetTimer(h, kUpdateCheckTimer, 30 * 60 * 1000, nullptr);
+            if (!g_quitAfterSave && GetSettingBool(L"AutoUpdate", true) && !updater::ReadyToApply()) updater::Check(false);
             return 0;
         }
         break;
@@ -766,6 +842,18 @@ LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         std::wstring s((const wchar_t*)cd->lpData, cd->cbData / sizeof(wchar_t));
         if (!s.empty() && s.back() == L'\0') s.pop_back();
         if (s.find(L'\0') != std::wstring::npos) return FALSE;
+        if (s == L"--printscreen") {
+            // A hardware button mapper may run below the integrity level of the foreground app.
+            // Resolve the binding here, while the button is pressed, before activating any window.
+            const UINT mods = ReadAsyncMods();
+            if (SettingsDialogTryCaptureKey(mods, VK_SNAPSHOT)) return TRUE;
+            for (const auto& b : g_bound) {
+                if (b.ok && b.vk == VK_SNAPSHOT && b.mods == mods) {
+                    return PostMessageW(h, WM_HOOK_HOTKEY, b.cmd, MAKELPARAM(mods, VK_SNAPSHOT));
+                }
+            }
+            return FALSE;
+        }
         if (s.rfind(L"--edit ", 0) == 0) {
             std::wstring file = s.substr(7);
             RunOnMain([file] {
@@ -993,8 +1081,7 @@ void ApplyProcessPriority() {
 }
 
 bool ElevatedAutostartEnabled() {
-    DWORD code = 1;
-    return RunHiddenExitCode(L"schtasks.exe /Query /TN \"ZipshotElevated\"", code) && code == 0;
+    return LoginTask(LoginTaskAction::Query) == S_OK;
 }
 
 bool SetElevatedAutostart(bool on) {
@@ -1005,21 +1092,13 @@ bool SetElevatedAutostart(bool on) {
         HINSTANCE r = ShellExecuteW(nullptr, L"runas", exe, flag, nullptr, SW_SHOWNORMAL);
         return (INT_PTR)r > 32;
     }
-    DWORD code = 1;
-    if (on) {
-        wchar_t exe[MAX_PATH];
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring cmd = L"schtasks.exe /Create /TN \"ZipshotElevated\" /SC ONLOGON /RL HIGHEST /F /TR \"\\\"" +
-                           std::wstring(exe) + L"\\\"\"";
-        if (RunHiddenExitCode(cmd, code) && code == 0) {
-            SetAutostart(false);  // Avoid launching a second non-elevated instance at login
-            return true;
-        }
+    HRESULT hr = LoginTask(on ? LoginTaskAction::Enable : LoginTaskAction::Disable);
+    if (FAILED(hr)) {
+        Log(L"elevated autostart: scheduling failed (0x%08lX)", static_cast<unsigned long>(hr));
         return false;
-    } else {
-        RunHiddenExitCode(L"schtasks.exe /Delete /TN \"ZipshotElevated\" /F", code);
-        return true;
     }
+    if (on) SetAutostart(false);
+    return true;
 }
 
 void RunOnMain(std::function<void()> fn) {
@@ -1091,11 +1170,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     if (!test) {
         if (arg1 == L"--enable-elevated-autostart" || arg1 == L"--disable-elevated-autostart") {
             bool on = (arg1 == L"--enable-elevated-autostart");
-            SetElevatedAutostart(on);
+            bool ok = SetElevatedAutostart(on);
             // If we're now elevated and enabled it, also take over from any non-elevated instance.
-            if (!on) {
+            if (!ok || !on || !IsProcessElevated()) {
                 LocalFree(argv);
-                return 0;
+                return ok ? 0 : 1;
             }
             arg1 = L"--takeover";
         }
@@ -1104,8 +1183,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
 
     HANDLE mutex = nullptr;
     if (!test) {
-        mutex = CreateMutexW(nullptr, TRUE, L"Local\\ZipshotSingleton");
-        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        // The singleton is a lifetime marker. A normal launcher only needs to open the
+        // existing handle when the tray instance is elevated.
+        mutex = CreateMutexExW(nullptr, L"Local\\ZipshotSingleton", 0, SYNCHRONIZE);
+        DWORD mutexError = GetLastError();
+        if (!mutex && mutexError != ERROR_ACCESS_DENIED) {
+            Log(L"singleton: creation failed (%lu)", mutexError);
+            LocalFree(argv);
+            return 1;
+        }
+        if (!mutex || mutexError == ERROR_ALREADY_EXISTS) {
             HWND other = FindWindowW(kMainClass, nullptr);
             // If an elevated Zipshot is launched (or --takeover requested), cleanly hand off from the old instance
             // instead of silently exiting and leaving the non-admin Zipshot running!
@@ -1139,8 +1226,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
                         }
                     }
                     if (mutex) CloseHandle(mutex);
-                    mutex = CreateMutexW(nullptr, TRUE, L"Local\\ZipshotSingleton");
-                    if (GetLastError() != ERROR_ALREADY_EXISTS) {
+                    mutex = CreateMutexExW(nullptr, L"Local\\ZipshotSingleton", 0, SYNCHRONIZE);
+                    if (mutex && GetLastError() != ERROR_ALREADY_EXISTS) {
                         arg1.clear();
                         goto acquired_singleton;
                     }

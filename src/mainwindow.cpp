@@ -869,12 +869,26 @@ void PaintToolbar(HDC dc) {
     for (int i=0;i<5;++i) button(t.filters[i], names[i], (int)g_mw->filter == i, g_mw->toolbarHover == (int)kFilterBase+i);
     if (t.status.right > t.status.left) {
         if (updater::HasUpdate() || updater::Downloading()) {
+            bool ready = updater::ReadyToApply() && !updater::Downloading();
             std::wstring upLabel = updater::Downloading()
                 ? (std::wstring(Tr(L"Обновление ", L"Updating ")) + std::to_wstring((int)(updater::Progress() * 100)) + L"%")
-                : (std::wstring(Tr(L"↓ Обновить ", L"↓ Update ")) + updater::AvailableVersion());
-            int pillW = std::min<int>(t.status.right - t.status.left, std::max(S(120), TextW(dc, upLabel) + S(24)));
+                : ready
+                    ? (std::wstring(Tr(L"↑ Перезапустить v", L"↑ Restart v")) + updater::AvailableVersion())
+                    : (std::wstring(Tr(L"↓ Обновить ", L"↓ Update ")) + updater::AvailableVersion());
+            int pillW = std::min<int>(t.status.right - t.status.left, std::max(S(136), TextW(dc, upLabel) + S(24)));
             RECT pill{t.status.right - pillW, t.status.top, t.status.right, t.status.bottom};
-            button(pill, upLabel.c_str(), false, g_mw->toolbarHover == (int)kUpdatePill, true);
+            if (ready) {
+                COLORREF bg = g_mw->toolbarHover == (int)kUpdatePill ? RGB(48, 168, 92) : RGB(38, 146, 78);
+                SetDCBrushColor(dc, bg);
+                SetDCPenColor(dc, RGB(60, 190, 108));
+                HGDIOBJ ob = SelectObject(dc, GetStockObject(DC_BRUSH)), op = SelectObject(dc, GetStockObject(DC_PEN));
+                RoundRect(dc, pill.left, pill.top, pill.right, pill.bottom, S(6), S(6));
+                SelectObject(dc, ob); SelectObject(dc, op);
+                SetTextColor(dc, RGB(255, 255, 255));
+                DrawTextW(dc, upLabel.c_str(), -1, &pill, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            } else {
+                button(pill, upLabel.c_str(), false, g_mw->toolbarHover == (int)kUpdatePill, true);
+            }
             if (updater::Downloading()) {
                 int barW = (int)((pill.right - pill.left - S(12)) * std::clamp(updater::Progress(), 0.0, 1.0));
                 RECT track{pill.left + S(6), pill.bottom - S(4), pill.right - S(6), pill.bottom - S(2)};

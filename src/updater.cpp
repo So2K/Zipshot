@@ -27,8 +27,13 @@ struct State {
     std::mutex mu;
     bool checking = false;
     bool downloading = false;
+    bool applyAfterDownload = false;
     double progress = 0.0;
     ReleaseInfo available;
+    std::wstring stagedPath;
+    std::wstring stagedVersion;
+    AssetKind stagedKind = AssetKind::None;
+    std::wstring lastEtag;
     std::wstring status;
     bool statusInitialized = false;
 };
@@ -298,7 +303,8 @@ std::wstring SanitizeFileToken(const std::wstring& raw, size_t maxLen = 64) {
     return out;
 }
 
-bool HttpGetText(const std::wstring& url, const wchar_t* accept, DWORD timeoutMs, DWORD& statusCode, std::string& body) {
+bool HttpGetText(const std::wstring& url, const wchar_t* accept, DWORD timeoutMs, DWORD& statusCode, std::string& body,
+                 const std::wstring& ifNoneMatch = L"", std::wstring* outEtag = nullptr) {
     statusCode = 0;
     body.clear();
     std::wstring host, path;
@@ -317,13 +323,24 @@ bool HttpGetText(const std::wstring& url, const wchar_t* accept, DWORD timeoutMs
         std::wstring hdr = std::wstring(L"Accept: ") + accept + L"\r\n";
         WinHttpAddRequestHeaders(req.h, hdr.c_str(), (DWORD)hdr.size(), WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     }
+    if (!ifNoneMatch.empty()) {
+        std::wstring hdr = L"If-None-Match: " + ifNoneMatch + L"\r\n";
+        WinHttpAddRequestHeaders(req.h, hdr.c_str(), (DWORD)hdr.size(), WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    }
     if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(req.h, nullptr))
         return false;
     DWORD sz = sizeof(statusCode);
     WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &sz,
                         WINHTTP_NO_HEADER_INDEX);
+    if (statusCode == 304) return true;
     if (statusCode < 200 || statusCode >= 300) return false;
+    if (outEtag) {
+        wchar_t etBuf[128]{};
+        DWORD etSz = sizeof(etBuf);
+        if (WinHttpQueryHeaders(req.h, WINHTTP_QUERY_ETAG, WINHTTP_HEADER_NAME_BY_INDEX, etBuf, &etSz, WINHTTP_NO_HEADER_INDEX))
+            *outEtag = etBuf;
+    }
     char buf[16384];
     DWORD avail = 0;
     while (WinHttpQueryDataAvailable(req.h, &avail) && avail > 0) {
@@ -334,6 +351,56 @@ bool HttpGetText(const std::wstring& url, const wchar_t* accept, DWORD timeoutMs
         if (body.size() > 4 * 1024 * 1024) return false;
     }
     return true;
+}
+
+// Rate-limit-free discovery via github.com/<repo>/releases/latest redirect (zero GitHub API quota).
+bool FetchLatestTagViaWebRedirect(std::wstring& outRawTag) {
+    outRawTag.clear();
+    std::wstring url = std::wstring(L"https://github.com/") + kRepo + L"/releases/latest";
+    std::wstring host, path;
+    INTERNET_PORT port = 0;
+    bool https = true;
+    if (!CrackUrl(url, host, path, port, https)) return false;
+    WinHttpHandle ses = OpenSession();
+    if (!ses) return false;
+    WinHttpSetTimeouts(ses.h, 8000, 8000, 8000, 8000);
+    WinHttpHandle conn(WinHttpConnect(ses.h, host.c_str(), port, 0));
+    if (!conn) return false;
+    WinHttpHandle req(WinHttpOpenRequest(conn.h, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                         WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+    if (!req) return false;
+    DWORD opt = WINHTTP_DISABLE_REDIRECTS;
+    WinHttpSetOption(req.h, WINHTTP_OPTION_DISABLE_FEATURE, &opt, sizeof(opt));
+    if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(req.h, nullptr))
+        return false;
+    DWORD code = 0, sz = sizeof(code);
+    WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &sz,
+                        WINHTTP_NO_HEADER_INDEX);
+    if (code < 300 || code >= 400) return false;
+    wchar_t locBuf[1024]{};
+    DWORD locSz = sizeof(locBuf);
+    if (!WinHttpQueryHeaders(req.h, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, locBuf, &locSz, WINHTTP_NO_HEADER_INDEX))
+        return false;
+    std::wstring loc(locBuf);
+    size_t idx = loc.rfind(L"/tag/");
+    if (idx == std::wstring::npos) return false;
+    std::wstring tag = loc.substr(idx + 5);
+    size_t cut = tag.find_first_of(L"?# \r\n");
+    if (cut != std::wstring::npos) tag.resize(cut);
+    if (tag.empty()) return false;
+    outRawTag = tag;
+    return true;
+}
+
+bool FetchReleaseViaWeb(ReleaseInfo& out) {
+    std::wstring rawTag;
+    if (!FetchLatestTagViaWebRedirect(rawTag)) return false;
+    std::wstring url = std::wstring(L"https://github.com/") + kRepo + L"/releases/expanded_assets/" + rawTag;
+    DWORD code = 0;
+    std::string html;
+    if (!HttpGetText(url, L"text/html", 10000, code, html) || code != 200) return false;
+    return ParseExpandedAssetsHtml(rawTag, html, out);
 }
 
 bool ComputeFileSha256(const std::wstring& path, std::string& outHex) {
@@ -515,6 +582,59 @@ bool ParseLatestReleaseJson(const std::string& jsonUtf8, ReleaseInfo& out) {
     return out.kind != AssetKind::None && !out.downloadUrl.empty();
 }
 
+bool ParseExpandedAssetsHtml(const std::wstring& rawTag, const std::string& htmlUtf8, ReleaseInfo& out) {
+    out = {};
+    std::wstring tag = rawTag;
+    while (!tag.empty() && (tag.front() == L'v' || tag.front() == L'V' || tag.front() == L' ')) tag.erase(0, 1);
+    while (!tag.empty() && tag.back() == L' ') tag.pop_back();
+    tag = SanitizeFileToken(tag, 48);
+    if (tag.empty()) return false;
+    out.version = tag;
+
+    int bestScore = 0;
+    size_t pos = 0;
+    const std::string needle = "href=\"/";
+    while ((pos = htmlUtf8.find(needle, pos)) != std::string::npos) {
+        size_t start = pos + 6;  // points to '/'
+        size_t end = htmlUtf8.find('"', start);
+        if (end == std::string::npos) break;
+        pos = end + 1;
+        std::string rel = htmlUtf8.substr(start, end - start);
+        if (rel.find("/releases/download/") == std::string::npos) continue;
+        size_t slash = rel.rfind('/');
+        if (slash == std::string::npos || slash + 1 >= rel.size()) continue;
+        std::wstring name = Utf8ToWide(rel.substr(slash + 1));
+        std::wstring url = L"https://github.com" + Utf8ToWide(rel);
+        std::wstring low = LowerW(name);
+        if (low == L"sha256sums.txt" || low == L"sha256sums") {
+            out.sha256Url = url;
+            continue;
+        }
+        int score = 0;
+        AssetKind kind = AssetKind::None;
+        if (EndsWithI(low, L".exe")) {
+            bool isSetup = low.find(L"setup") != std::wstring::npos || low.find(L"installer") != std::wstring::npos;
+            if (!isSetup && (low == L"zipshot.exe" || low.find(L"zipshot") != std::wstring::npos)) {
+                score = 30;
+                kind = AssetKind::StandaloneExe;
+            } else if (isSetup) {
+                score = 20;
+                kind = AssetKind::InstallerExe;
+            }
+        } else if (EndsWithI(low, L".zip") && low.find(L"zipshot") != std::wstring::npos) {
+            score = 10;
+            kind = AssetKind::PortableZip;
+        }
+        if (score > bestScore) {
+            bestScore = score;
+            out.assetName = name;
+            out.downloadUrl = url;
+            out.kind = kind;
+        }
+    }
+    return out.kind != AssetKind::None && !out.downloadUrl.empty();
+}
+
 bool ParseSha256ForAsset(const std::string& sumsUtf8, const std::wstring& assetName, std::string& outHexLower) {
     outHexLower.clear();
     std::wstring target = LowerW(PathFindFileNameW(assetName.c_str()));
@@ -555,11 +675,49 @@ void CleanupOldExe() {
     }
 }
 
+void DownloadInternal(bool applyImmediately);
+
+bool ApplyStagedNow(const std::wstring& stagedPath, AssetKind kind, const std::wstring& version, std::wstring& errOut) {
+    if (stagedPath.empty() || GetFileAttributesW(stagedPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        errOut = Tr(L"Подготовленный файл обновления не найден.", L"Staged update file not found.");
+        return false;
+    }
+    if (kind == AssetKind::InstallerExe) {
+        if (!HasHeaderMagic(stagedPath, "MZ", 2)) {
+            errOut = Tr(L"Скачанный установщик повреждён.", L"Downloaded installer is invalid.");
+            return false;
+        }
+        HINSTANCE r = ShellExecuteW(nullptr, L"open", stagedPath.c_str(),
+                                    L"/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /NORESTART", nullptr, SW_SHOWNORMAL);
+        if ((INT_PTR)r <= 32) {
+            errOut = Tr(L"Не удалось запустить установщик обновления.", L"Could not launch the update installer.");
+            return false;
+        }
+        Sleep(250);
+        RunOnMain([] { RunCommand(C_Quit); });
+        return true;
+    }
+    if (!HasHeaderMagic(stagedPath, "MZ", 2)) {
+        errOut = Tr(L"Скачанный исполняемый файл повреждён.", L"Downloaded executable is invalid.");
+        return false;
+    }
+    if (!SwapAndRestart(stagedPath)) {
+        errOut = Tr(L"Не удалось заменить zipshot.exe (нет прав на запись в папку программы).",
+                    L"Could not replace zipshot.exe (no write access to the program folder).");
+        return false;
+    }
+    Log(L"updater: swapped to v%s in-place, restarting", version.c_str());
+    RunOnMain([] { RunCommand(C_Quit); });
+    return true;
+}
+
 void Check(bool manual) {
+    std::wstring prevEtag;
     {
         std::lock_guard<std::mutex> lk(S().mu);
         if (S().checking || S().downloading) return;
         S().checking = true;
+        prevEtag = S().lastEtag;
         if (manual) {
             S().status = Tr(L"Проверяю обновления…", L"Checking for updates…");
             S().statusInitialized = true;
@@ -567,20 +725,40 @@ void Check(bool manual) {
     }
     MainWindowRefresh();
     try {
-        std::thread([manual] {
-            std::wstring url = std::wstring(L"https://api.github.com/repos/") + kRepo + L"/releases/latest";
-            DWORD code = 0;
-            std::string body;
-            bool ok = HttpGetText(url, L"application/vnd.github+json", 12000, code, body);
+        std::thread([manual, prevEtag] {
             ReleaseInfo info;
-            bool parsed = ok && ParseLatestReleaseJson(body, info);
-            bool newer = parsed && IsNewerVersion(info.version, kAppVersion);
-            RunOnMain([manual, ok, code, newer, info = std::move(info)] {
+            DWORD code = 0;
+            std::wstring newEtag;
+            bool ok = false;
+            bool notModified = false;
+
+            // 1. Primary rate-limit-free discovery via github.com web redirect + expanded_assets.
+            if (FetchReleaseViaWeb(info)) {
+                ok = true;
+            } else {
+                // 2. Fallback to ETag-cached GitHub REST API (304 consumes zero quota).
+                std::wstring url = std::wstring(L"https://api.github.com/repos/") + kRepo + L"/releases/latest";
+                std::string body;
+                if (HttpGetText(url, L"application/vnd.github+json", 12000, code, body, prevEtag, &newEtag)) {
+                    if (code == 304) {
+                        ok = true;
+                        notModified = true;
+                    } else if (ParseLatestReleaseJson(body, info)) {
+                        ok = true;
+                    }
+                }
+            }
+
+            bool newer = ok && !notModified && IsNewerVersion(info.version, kAppVersion);
+            RunOnMain([manual, ok, notModified, code, newer, newEtag, info = std::move(info)] {
                 std::wstring msg;
+                bool startPreload = false;
+                bool alreadyReady = false;
                 {
                     std::lock_guard<std::mutex> lk(S().mu);
                     S().checking = false;
                     S().statusInitialized = true;
+                    if (!newEtag.empty()) S().lastEtag = newEtag;
                     if (!ok) {
                         S().status = DefaultStatus();
                         if (manual) {
@@ -589,14 +767,34 @@ void Check(bool manual) {
                                        : Tr(L"Не удалось подключиться к GitHub для проверки обновлений.",
                                             L"Could not connect to GitHub to check for updates.");
                         }
+                    } else if (notModified) {
+                        alreadyReady = !S().stagedPath.empty() && S().stagedVersion == S().available.version &&
+                                       GetFileAttributesW(S().stagedPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+                        if (!alreadyReady && S().available.version.empty()) {
+                            S().status = std::wstring(Tr(L"Последняя версия (", L"Up to date (")) + kAppVersion + L")";
+                            if (manual) {
+                                msg = std::wstring(Tr(L"У вас установлена последняя версия Zipshot (", L"You already have the latest Zipshot (")) +
+                                      kAppVersion + L").";
+                            }
+                        }
                     } else if (newer) {
                         S().available = info;
-                        S().status = std::wstring(Tr(L"Доступно обновление ", L"Update available: ")) + info.version +
-                                     (info.assetSize ? L" (" + FormatBytes(info.assetSize) + L")" : L"");
+                        alreadyReady = !S().stagedPath.empty() && S().stagedVersion == info.version &&
+                                       GetFileAttributesW(S().stagedPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+                        if (alreadyReady) {
+                            S().status = std::wstring(Tr(L"Готово к установке: v", L"Ready to install: v")) + info.version;
+                        } else {
+                            S().status = std::wstring(Tr(L"Доступно обновление ", L"Update available: ")) + info.version +
+                                         (info.assetSize ? L" (" + FormatBytes(info.assetSize) + L")" : L"");
+                            if (!manual && GetSettingBool(L"AutoUpdate", true)) startPreload = true;
+                        }
                         if (manual) {
                             msg = std::wstring(Tr(L"Доступна новая версия Zipshot ", L"New Zipshot version available: ")) + info.version +
                                   (info.assetSize ? L" (" + FormatBytes(info.assetSize) + L")" : L"") +
-                                  Tr(L".\n\nУстановить сейчас?", L".\n\nInstall now?");
+                                  (alreadyReady
+                                       ? Tr(L" (уже скачано).\n\nПерезапустить и установить сейчас?",
+                                            L" (already downloaded).\n\nRestart and install now?")
+                                       : Tr(L".\n\nУстановить сейчас?", L".\n\nInstall now?"));
                         }
                     } else {
                         S().available = {};
@@ -608,8 +806,11 @@ void Check(bool manual) {
                     }
                 }
                 MainWindowRefresh();
-                if (manual && !msg.empty()) {
-                    if (newer) {
+                if (startPreload) {
+                    // FluxCord-style silent background pre-download so 1-click Apply takes <0.3s!
+                    DownloadInternal(false);
+                } else if (manual && !msg.empty()) {
+                    if (newer || alreadyReady) {
                         if (MessageBoxW(nullptr, msg.c_str(), Tr(L"Обновление Zipshot", L"Zipshot Update"),
                                         MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND) == IDYES) {
                             DownloadAndInstall();
@@ -629,12 +830,17 @@ void Check(bool manual) {
     }
 }
 
-void DownloadAndInstall() {
+void DownloadInternal(bool applyImmediately) {
     ReleaseInfo info;
     {
         std::lock_guard<std::mutex> lk(S().mu);
-        if (S().downloading || S().available.downloadUrl.empty()) return;
+        if (S().downloading) {
+            if (applyImmediately) S().applyAfterDownload = true;
+            return;
+        }
+        if (S().available.downloadUrl.empty()) return;
         S().downloading = true;
+        S().applyAfterDownload = applyImmediately;
         S().progress = 0.0;
         info = S().available;
         S().status = std::wstring(Tr(L"Скачиваю Zipshot ", L"Downloading Zipshot ")) + info.version + L"…";
@@ -643,21 +849,27 @@ void DownloadAndInstall() {
     MainWindowRefresh();
 
     try {
-        std::thread([info] {
+        std::thread([info, applyImmediately] {
             auto fail = [&](const std::wstring& err) {
                 Log(L"updater: %s", err.c_str());
-                RunOnMain([err, ver = info.version] {
+                RunOnMain([err, ver = info.version, applyImmediately] {
+                    bool showPopup = applyImmediately;
                     {
                         std::lock_guard<std::mutex> lk(S().mu);
+                        if (S().applyAfterDownload) showPopup = true;
                         S().downloading = false;
+                        S().applyAfterDownload = false;
                         S().progress = 0.0;
-                        S().status = std::wstring(Tr(L"Ошибка обновления (", L"Update failed (")) + ver + L")";
+                        S().status = showPopup ? (std::wstring(Tr(L"Ошибка обновления (", L"Update failed (")) + ver + L")")
+                                               : (std::wstring(Tr(L"Доступно обновление ", L"Update available: ")) + ver);
                         S().statusInitialized = true;
                     }
                     MainWindowRefresh();
-                    PlayUiSound(S_Error);
-                    MessageBoxW(nullptr, err.c_str(), Tr(L"Обновление Zipshot", L"Zipshot Update"),
-                                MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+                    if (showPopup) {
+                        PlayUiSound(S_Error);
+                        MessageBoxW(nullptr, err.c_str(), Tr(L"Обновление Zipshot", L"Zipshot Update"),
+                                    MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+                    }
                 });
             };
 
@@ -669,7 +881,6 @@ void DownloadAndInstall() {
             if (safeName.empty()) safeName = L"zipshot-update.exe";
             std::wstring dest = std::wstring(tmpBuf) + L"zipshot_upd_" + safeVer + L"_" + safeName;
             std::wstring part = dest + L".part";
-            DeleteFileW(part.c_str());
 
             std::wstring host, path;
             INTERNET_PORT port = 0;
@@ -678,73 +889,110 @@ void DownloadAndInstall() {
                 fail(Tr(L"Некорректная ссылка на обновление.", L"Invalid update download URL."));
                 return;
             }
-            WinHttpHandle ses = OpenSession();
-            if (!ses) { fail(Tr(L"Не удалось инициализировать WinHTTP.", L"Could not initialize WinHTTP.")); return; }
-            WinHttpSetTimeouts(ses.h, 15000, 15000, 30000, 60000);
-            WinHttpHandle conn(WinHttpConnect(ses.h, host.c_str(), port, 0));
-            if (!conn) { fail(Tr(L"Не удалось подключиться к серверу загрузки.", L"Could not connect to download server.")); return; }
-            WinHttpHandle req(WinHttpOpenRequest(conn.h, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
-                                                 WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0));
-            if (!req) { fail(Tr(L"Не удалось создать HTTP-запрос.", L"Could not create HTTP request.")); return; }
-            if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-                !WinHttpReceiveResponse(req.h, nullptr)) {
-                fail(Tr(L"Не удалось начать загрузку обновления.", L"Could not start update download."));
-                return;
-            }
-            DWORD statusCode = 0, sz = sizeof(statusCode);
-            WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
-                                &statusCode, &sz, WINHTTP_NO_HEADER_INDEX);
-            if (statusCode < 200 || statusCode >= 300) {
-                fail(std::wstring(Tr(L"Сервер вернул ошибку HTTP ", L"Server returned HTTP ")) + std::to_wstring(statusCode));
-                return;
-            }
-            wchar_t clBuf[64]{};
-            DWORD clSz = sizeof(clBuf);
-            uint64_t total = info.assetSize;
-            if (WinHttpQueryHeaders(req.h, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, clBuf, &clSz,
-                                    WINHTTP_NO_HEADER_INDEX)) {
-                uint64_t parsed = _wcstoui64(clBuf, nullptr, 10);
-                if (parsed > 0) total = parsed;
-            }
 
-            HANDLE outFile = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (outFile == INVALID_HANDLE_VALUE) {
-                fail(Tr(L"Не удалось создать временный файл обновления.", L"Could not create temporary update file."));
-                return;
-            }
-            std::vector<BYTE> buf(128 * 1024);
-            uint64_t readTotal = 0;
-            ULONGLONG lastUi = 0;
-            bool writeOk = true;
-            for (;;) {
-                DWORD got = 0;
-                if (!WinHttpReadData(req.h, buf.data(), (DWORD)buf.size(), &got)) { writeOk = false; break; }
-                if (!got) break;
-                DWORD wr = 0;
-                if (!WriteFile(outFile, buf.data(), got, &wr, nullptr) || wr != got) { writeOk = false; break; }
-                readTotal += got;
-                ULONGLONG now = GetTickCount64();
-                if (now - lastUi > 100) {
-                    lastUi = now;
-                    double prog = total > 0 ? std::clamp((double)readTotal / (double)total, 0.0, 1.0) : 0.0;
-                    std::wstring st = total > 0
-                        ? std::wstring(Tr(L"Скачивание ", L"Downloading ")) + info.version + L": " + FormatBytes(readTotal) + L" / " +
-                              FormatBytes(total) + L" (" + std::to_wstring((int)(prog * 100)) + L"%)"
-                        : std::wstring(Tr(L"Скачивание ", L"Downloading ")) + info.version + L": " + FormatBytes(readTotal);
-                    RunOnMain([prog, st] {
-                        {
-                            std::lock_guard<std::mutex> lk(S().mu);
-                            S().progress = prog;
-                            S().status = st;
-                        }
-                        MainWindowRefresh();
-                    });
+            // Resumable download with up to 3 automatic retries + live MB/s speed readout (FluxTube style).
+            bool downloaded = false;
+            std::wstring lastErr;
+            for (int attempt = 0; attempt < 3 && !downloaded; ++attempt) {
+                if (attempt > 0) Sleep(1500);
+                uint64_t existingBytes = 0;
+                WIN32_FILE_ATTRIBUTE_DATA fad{};
+                if (GetFileAttributesExW(part.c_str(), GetFileExInfoStandard, &fad)) {
+                    existingBytes = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+                }
+
+                WinHttpHandle ses = OpenSession();
+                if (!ses) { lastErr = Tr(L"Не удалось инициализировать WinHTTP.", L"Could not initialize WinHTTP."); continue; }
+                WinHttpSetTimeouts(ses.h, 15000, 15000, 30000, 60000);
+                WinHttpHandle conn(WinHttpConnect(ses.h, host.c_str(), port, 0));
+                if (!conn) { lastErr = Tr(L"Не удалось подключиться к серверу загрузки.", L"Could not connect to download server."); continue; }
+                WinHttpHandle req(WinHttpOpenRequest(conn.h, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                                     WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0));
+                if (!req) { lastErr = Tr(L"Не удалось создать HTTP-запрос.", L"Could not create HTTP request."); continue; }
+                if (existingBytes > 0) {
+                    std::wstring rng = L"Range: bytes=" + std::to_wstring(existingBytes) + L"-\r\n";
+                    WinHttpAddRequestHeaders(req.h, rng.c_str(), (DWORD)rng.size(), WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+                }
+                if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+                    !WinHttpReceiveResponse(req.h, nullptr)) {
+                    lastErr = Tr(L"Не удалось начать загрузку обновления.", L"Could not start update download.");
+                    continue;
+                }
+                DWORD statusCode = 0, sz = sizeof(statusCode);
+                WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                                    &statusCode, &sz, WINHTTP_NO_HEADER_INDEX);
+                bool resumed = (statusCode == 206 && existingBytes > 0);
+                if (statusCode == 416) {
+                    DeleteFileW(part.c_str());
+                    continue;
+                }
+                if (statusCode < 200 || statusCode >= 300) {
+                    lastErr = std::wstring(Tr(L"Сервер вернул ошибку HTTP ", L"Server returned HTTP ")) + std::to_wstring(statusCode);
+                    continue;
+                }
+                wchar_t clBuf[64]{};
+                DWORD clSz = sizeof(clBuf);
+                uint64_t total = info.assetSize;
+                if (WinHttpQueryHeaders(req.h, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, clBuf, &clSz,
+                                        WINHTTP_NO_HEADER_INDEX)) {
+                    uint64_t parsed = _wcstoui64(clBuf, nullptr, 10);
+                    if (parsed > 0) total = resumed ? (existingBytes + parsed) : parsed;
+                }
+
+                HANDLE outFile = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr,
+                                             resumed ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (outFile == INVALID_HANDLE_VALUE) {
+                    lastErr = Tr(L"Не удалось создать временный файл обновления.", L"Could not create temporary update file.");
+                    continue;
+                }
+                if (resumed) {
+                    LARGE_INTEGER endPos{};
+                    SetFilePointerEx(outFile, endPos, nullptr, FILE_END);
+                }
+                std::vector<BYTE> buf(128 * 1024);
+                uint64_t readTotal = resumed ? existingBytes : 0;
+                uint64_t speedStartBytes = readTotal;
+                ULONGLONG speedStartMs = GetTickCount64();
+                ULONGLONG lastUi = 0;
+                bool writeOk = true;
+                for (;;) {
+                    DWORD got = 0;
+                    if (!WinHttpReadData(req.h, buf.data(), (DWORD)buf.size(), &got)) { writeOk = false; break; }
+                    if (!got) break;
+                    DWORD wr = 0;
+                    if (!WriteFile(outFile, buf.data(), got, &wr, nullptr) || wr != got) { writeOk = false; break; }
+                    readTotal += got;
+                    ULONGLONG now = GetTickCount64();
+                    if (now - lastUi > 120) {
+                        lastUi = now;
+                        double prog = total > 0 ? std::clamp((double)readTotal / (double)total, 0.0, 1.0) : 0.0;
+                        double dt = std::max(0.05, (now - speedStartMs) / 1000.0);
+                        double mbps = (double)(readTotal - speedStartBytes) / (1024.0 * 1024.0) / dt;
+                        wchar_t spd[32]{};
+                        swprintf_s(spd, L"%.1f MB/s", mbps);
+                        std::wstring st = total > 0
+                            ? std::wstring(Tr(L"Скачивание ", L"Downloading ")) + info.version + L": " +
+                                  std::to_wstring((int)(prog * 100)) + L"% • " + spd
+                            : std::wstring(Tr(L"Скачивание ", L"Downloading ")) + info.version + L": " + FormatBytes(readTotal);
+                        RunOnMain([prog, st] {
+                            {
+                                std::lock_guard<std::mutex> lk(S().mu);
+                                S().progress = prog;
+                                S().status = st;
+                            }
+                            MainWindowRefresh();
+                        });
+                    }
+                }
+                CloseHandle(outFile);
+                if (writeOk && readTotal > 0 && (total == 0 || readTotal >= total)) {
+                    downloaded = true;
+                } else {
+                    lastErr = Tr(L"Загрузка обновления прервана.", L"Update download was interrupted.");
                 }
             }
-            CloseHandle(outFile);
-            if (!writeOk || readTotal == 0) {
-                DeleteFileW(part.c_str());
-                fail(Tr(L"Загрузка обновления прервана.", L"Update download was interrupted."));
+            if (!downloaded) {
+                fail(lastErr.empty() ? Tr(L"Загрузка обновления прервана.", L"Update download was interrupted.") : lastErr);
                 return;
             }
             if (!MoveFileExW(part.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING)) {
@@ -769,67 +1017,84 @@ void DownloadAndInstall() {
                 }
             }
 
-            RunOnMain([ver = info.version] {
-                {
-                    std::lock_guard<std::mutex> lk(S().mu);
-                    S().progress = 1.0;
-                    S().status = std::wstring(Tr(L"Устанавливаю ", L"Installing ")) + ver + L"…";
-                }
-                MainWindowRefresh();
-            });
-
-            if (info.kind == AssetKind::InstallerExe) {
-                if (!HasHeaderMagic(dest, "MZ", 2)) {
-                    DeleteFileW(dest.c_str());
-                    fail(Tr(L"Скачанный установщик повреждён.", L"Downloaded installer is invalid."));
-                    return;
-                }
-                HINSTANCE r = ShellExecuteW(nullptr, L"open", dest.c_str(),
-                                            L"/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /NORESTART", nullptr, SW_SHOWNORMAL);
-                if ((INT_PTR)r <= 32) {
-                    fail(Tr(L"Не удалось запустить установщик обновления.", L"Could not launch the update installer."));
-                    return;
-                }
-                Sleep(300);
-                RunOnMain([] { RunCommand(C_Quit); });
-                return;
-            }
-
-            std::wstring newExe = dest;
+            std::wstring readyPath = dest;
             if (info.kind == AssetKind::PortableZip) {
                 if (!HasHeaderMagic(dest, "PK\x03\x04", 4)) {
                     DeleteFileW(dest.c_str());
                     fail(Tr(L"Скачанный архив повреждён.", L"Downloaded archive is invalid."));
                     return;
                 }
-                std::wstring extractDir = std::wstring(tmpBuf) + L"zipshot_upd_" + info.version + L"_ext";
-                if (!ExtractExeFromZip(dest, extractDir, newExe)) {
+                std::wstring extractDir = std::wstring(tmpBuf) + L"zipshot_upd_" + safeVer + L"_ext";
+                if (!ExtractExeFromZip(dest, extractDir, readyPath)) {
                     DeleteFileW(dest.c_str());
                     fail(Tr(L"Не удалось распаковать zipshot.exe из архива.", L"Could not extract zipshot.exe from the archive."));
                     return;
                 }
                 DeleteFileW(dest.c_str());
             }
-
-            if (!HasHeaderMagic(newExe, "MZ", 2)) {
-                DeleteFileW(newExe.c_str());
+            if (!HasHeaderMagic(readyPath, "MZ", 2)) {
+                DeleteFileW(readyPath.c_str());
                 fail(Tr(L"Скачанный исполняемый файл повреждён.", L"Downloaded executable is invalid."));
                 return;
             }
-            if (!SwapAndRestart(newExe)) {
-                fail(Tr(L"Не удалось заменить zipshot.exe (нет прав на запись в папку программы).",
-                        L"Could not replace zipshot.exe (no write access to the program folder)."));
-                return;
+
+            bool shouldApply = false;
+            {
+                std::lock_guard<std::mutex> lk(S().mu);
+                S().stagedPath = readyPath;
+                S().stagedVersion = info.version;
+                S().stagedKind = info.kind;
+                S().downloading = false;
+                S().progress = 1.0;
+                shouldApply = S().applyAfterDownload;
+                S().applyAfterDownload = false;
+                S().status = shouldApply
+                    ? (std::wstring(Tr(L"Устанавливаю ", L"Installing ")) + info.version + L"…")
+                    : (std::wstring(Tr(L"Готово к установке: v", L"Ready to install: v")) + info.version);
+                S().statusInitialized = true;
             }
-            RunOnMain([] { RunCommand(C_Quit); });
+            RunOnMain([] { MainWindowRefresh(); });
+
+            if (shouldApply) {
+                std::wstring applyErr;
+                if (!ApplyStagedNow(readyPath, info.kind, info.version, applyErr)) fail(applyErr);
+            } else {
+                Log(L"updater: pre-downloaded & verified v%s at %s", info.version.c_str(), readyPath.c_str());
+            }
         }).detach();
     } catch (...) {
         std::lock_guard<std::mutex> lk(S().mu);
         S().downloading = false;
+        S().applyAfterDownload = false;
         S().progress = 0.0;
         S().status = DefaultStatus();
         S().statusInitialized = true;
     }
+}
+
+void DownloadAndInstall() {
+    std::wstring stagedPath, stagedVer;
+    AssetKind stagedKind = AssetKind::None;
+    {
+        std::lock_guard<std::mutex> lk(S().mu);
+        if (!S().stagedPath.empty() && S().stagedVersion == S().available.version &&
+            GetFileAttributesW(S().stagedPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            stagedPath = S().stagedPath;
+            stagedVer = S().stagedVersion;
+            stagedKind = S().stagedKind;
+            S().status = std::wstring(Tr(L"Устанавливаю ", L"Installing ")) + stagedVer + L"…";
+        }
+    }
+    if (!stagedPath.empty()) {
+        MainWindowRefresh();
+        std::wstring err;
+        if (!ApplyStagedNow(stagedPath, stagedKind, stagedVer, err)) {
+            PlayUiSound(S_Error);
+            MessageBoxW(nullptr, err.c_str(), Tr(L"Обновление Zipshot", L"Zipshot Update"), MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+        }
+        return;
+    }
+    DownloadInternal(true);
 }
 
 bool Checking() {
@@ -843,6 +1108,11 @@ bool Downloading() {
 bool HasUpdate() {
     std::lock_guard<std::mutex> lk(S().mu);
     return !S().available.version.empty() && !S().available.downloadUrl.empty();
+}
+bool ReadyToApply() {
+    std::lock_guard<std::mutex> lk(S().mu);
+    return !S().stagedPath.empty() && !S().available.version.empty() && S().stagedVersion == S().available.version &&
+           GetFileAttributesW(S().stagedPath.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 double Progress() {
     std::lock_guard<std::mutex> lk(S().mu);

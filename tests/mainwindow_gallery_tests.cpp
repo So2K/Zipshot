@@ -223,6 +223,7 @@ namespace updater {
 bool Checking() { return false; }
 bool Downloading() { return false; }
 bool HasUpdate() { return false; }
+bool ReadyToApply() { return false; }
 double Progress() { return 0.0; }
 std::wstring AvailableVersion() { return L""; }
 std::wstring StatusText() { return L""; }

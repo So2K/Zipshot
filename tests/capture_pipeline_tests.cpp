@@ -54,7 +54,18 @@ Image Pixels(unsigned id, bool alpha = true) { Image image; image.w = image.h = 
 
 bool TestSetting(const wchar_t* key, bool value) { const auto found = test::settings.find(key); return found == test::settings.end() ? value : found->second; }
 DWORD WINAPI TestSequence() { return test::sequence.load(); }
-BOOL WINAPI TestPost(HWND, UINT, WPARAM, LPARAM value) { std::lock_guard<std::mutex> lock(test::mutex); test::callbacks.push_back(reinterpret_cast<std::function<void()>*>(value)); return TRUE; }
+std::vector<MSG> testHotkeyMessages;
+BOOL WINAPI TestPost(HWND window, UINT message, WPARAM id, LPARAM value) {
+    if (message != WM_APP + 2) {
+        testHotkeyMessages.push_back({window, message, id, value});
+        return TRUE;
+    }
+    std::lock_guard<std::mutex> lock(test::mutex);
+    test::callbacks.push_back(reinterpret_cast<std::function<void()>*>(value));
+    return TRUE;
+}
+SHORT WINAPI TestKeyState(int vk) { return vk == VK_CONTROL ? static_cast<SHORT>(0x8000) : 0; }
+LRESULT WINAPI TestNextHook(HHOOK, int, WPARAM, LPARAM) { return 0; }
 void TestCopy(const Image& image) { ++test::copies; test::clipboard = test::Id(image); ++test::sequence; }
 PreparedPngPtr TestPrepare(std::shared_ptr<const Image> image) {
     ++test::preparing;
@@ -115,6 +126,7 @@ void DownloadAndInstall() { Forbidden(); }
 bool Checking() { return false; }
 bool Downloading() { return false; }
 bool HasUpdate() { return false; }
+bool ReadyToApply() { return false; }
 std::wstring AvailableVersion() { return L""; }
 }  // namespace updater
 bool ImportShareXSettings(std::wstring&) { Forbidden(); }
@@ -160,6 +172,8 @@ namespace shapes_ext { bool PickSticker(HWND, POINT, float, std::wstring&, int&)
 #define GetSettingBool TestSetting
 #define GetClipboardSequenceNumber TestSequence
 #define PostMessageW TestPost
+#define GetAsyncKeyState TestKeyState
+#define CallNextHookEx TestNextHook
 #define CopyImageToClipboard TestCopy
 #define PreparePngWic TestPrepare
 #define PreparePng TestPrepare
@@ -177,6 +191,48 @@ namespace shapes_ext { bool PickSticker(HWND, POINT, float, std::wstring&, int&)
 #undef wWinMain
 
 namespace test {
+void CheckHotkeyDelivery() {
+    auto key = [](WPARAM event) {
+        KBDLLHOOKSTRUCT data{};
+        data.vkCode = VK_SNAPSHOT;
+        return LowLevelKeyProc(HC_ACTION, event, reinterpret_cast<LPARAM>(&data));
+    };
+    g_llBindings = {{C_Region, MOD_CONTROL, VK_SNAPSHOT, true}};
+    Check(key(WM_KEYDOWN) == 0 && key(WM_KEYUP) == 0 && testHotkeyMessages.empty(),
+          "registered Ctrl+PrintScreen reaches Windows for foreground activation");
+    g_llBindings.front().registered = false;
+    Check(key(WM_KEYDOWN) == 1 && key(WM_KEYDOWN) == 1 && key(WM_KEYUP) == 1 &&
+          testHotkeyMessages.size() == 1 && testHotkeyMessages.front().message == WM_HOOK_HOTKEY &&
+          testHotkeyMessages.front().wParam == C_Region &&
+          testHotkeyMessages.front().lParam == MAKELPARAM(MOD_CONTROL, VK_SNAPSHOT),
+          "unregistered combo dispatches once and consumes held key and release");
+    Check(key(WM_KEYDOWN) == 1 && key(WM_KEYUP) == 1 && testHotkeyMessages.size() == 2,
+          "second distinct press is immediately available");
+    g_llBindings.front().registered = true;
+    Check(key(WM_KEYUP) == 1 && testHotkeyMessages.size() == 3,
+          "release-only PrintScreen still dispatches with a native registration");
+    g_llBindings.clear();
+    testHotkeyMessages.clear();
+
+    wchar_t command[] = L"--printscreen";
+    COPYDATASTRUCT data{0, sizeof(command) - sizeof(wchar_t), command};
+    auto pressMappedButton = [&] {
+        return MainProc(g_main, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data));
+    };
+    g_bound = {{C_Full, 0, VK_SNAPSHOT, true, nullptr},
+               {C_LastRegion, MOD_CONTROL, VK_SNAPSHOT, true, nullptr}};
+    Check(pressMappedButton() && testHotkeyMessages.size() == 1 &&
+          testHotkeyMessages[0].message == WM_HOOK_HOTKEY && testHotkeyMessages[0].wParam == C_LastRegion,
+          "mapper request uses the current custom Ctrl+PrintScreen binding exactly once");
+    g_bound.back().ok = false;
+    Check(!pressMappedButton() && testHotkeyMessages.size() == 1,
+          "inactive shortcut is returned to mapper for normal PrintScreen handling");
+    g_bound.clear();
+    Check(!pressMappedButton() && testHotkeyMessages.size() == 1,
+          "unbound PrintScreen leaves the external mapper's normal behavior available");
+    testHotkeyMessages.clear();
+}
+
 void Reset(bool save = true, bool editor = false) {
     Check(g_stillJobs.load() == 0 && Pending() == 0, "previous completion fully drained");
     settings = {{L"AfterCopy", true}, {L"AfterSave", save}, {L"AfterToast", true}, {L"AfterEditor", editor}};
@@ -191,6 +247,7 @@ bool Complete(unsigned expectedCallbacks = 2) {
 
 int main() {
     test::mainThread = GetCurrentThreadId(); g_main = reinterpret_cast<HWND>(1);
+    test::CheckHotkeyDelivery();
     test::Reset(); test::holdImage = 1;
     FinishStill(test::Pixels(1), L"synthetic-alpha.png", L"Synthetic");
     test::Check(test::Wait([] { return test::preparing.load() == 1; }) && test::copies == 0 && g_stillJobs == 1,
