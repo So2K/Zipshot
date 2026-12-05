@@ -638,6 +638,59 @@ struct Recorder::Impl {
         ctx->Flush();
     }
 
+    void SeedCursorFromSystem() {
+        if (!cfg.drawCursor || useGdi || cfg.syntheticMotion) return;
+        CURSORINFO ci{sizeof(ci)};
+        if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) return;
+        ICONINFO ii{};
+        if (!GetIconInfo(ci.hCursor, &ii)) return;
+        BITMAP bm{};
+        int w = 32, h = 32;
+        if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm) && bm.bmWidth > 0 && bm.bmHeight > 0) {
+            w = std::min<int>(bm.bmWidth, 256);
+            h = std::min<int>(bm.bmHeight, 256);
+        } else if (ii.hbmMask && GetObjectW(ii.hbmMask, sizeof(bm), &bm) && bm.bmWidth > 0 && bm.bmHeight >= 2) {
+            w = std::min<int>(bm.bmWidth, 256);
+            h = std::min<int>(bm.bmHeight / 2, 256);
+        }
+        int hx = (int)ii.xHotspot, hy = (int)ii.yHotspot;
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+
+        void *kb = nullptr, *wb = nullptr;
+        HBITMAP kbmp = CreateDib(w, h, &kb), wbmp = CreateDib(w, h, &wb);
+        HDC dc = CreateCompatibleDC(nullptr);
+        if (kbmp && wbmp && kb && wb && dc) {
+            HGDIOBJ old = SelectObject(dc, kbmp);
+            PatBlt(dc, 0, 0, w, h, BLACKNESS);
+            DrawIconEx(dc, 0, 0, ci.hCursor, w, h, 0, nullptr, DI_NORMAL);
+            SelectObject(dc, wbmp);
+            PatBlt(dc, 0, 0, w, h, WHITENESS);
+            DrawIconEx(dc, 0, 0, ci.hCursor, w, h, 0, nullptr, DI_NORMAL);
+            GdiFlush();
+            SelectObject(dc, old);
+
+            std::vector<uint32_t> px((size_t)w * h);
+            const auto* K = (const uint32_t*)kb;
+            const auto* W = (const uint32_t*)wb;
+            for (size_t i = 0; i < px.size(); ++i) {
+                int d = 0;
+                for (int sh : {0, 8, 16}) d = std::max(d, (int)((W[i] >> sh) & 255) - (int)((K[i] >> sh) & 255));
+                uint32_t a = (uint32_t)std::clamp(255 - d, 0, 255);
+                uint32_t r = a ? std::min(255u, ((K[i] >> 16) & 255u) * 255u / a) : 0;
+                uint32_t g = a ? std::min(255u, ((K[i] >> 8) & 255u) * 255u / a) : 0;
+                uint32_t b = a ? std::min(255u, (K[i] & 255u) * 255u / a) : 0;
+                px[i] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+            UpdateCursorTexture(px, w, h);
+            cursorVisible = true;
+            cursorPos = {ci.ptScreenPos.x - cfg.monitor.left - hx, ci.ptScreenPos.y - cfg.monitor.top - hy};
+        }
+        if (dc) DeleteDC(dc);
+        if (kbmp) DeleteObject(kbmp);
+        if (wbmp) DeleteObject(wbmp);
+    }
+
     // Guarantees `cropBgra` holds valid desktop pixels at t=0 even when the desktop is 100% static!
     bool SeedInitialFrame() {
         if (cfg.syntheticMotion) {
@@ -649,6 +702,23 @@ struct Recorder::Impl {
         ComPtr<IDXGIResource> res;
         if (dup && SUCCEEDED(dup->AcquireNextFrame(24, &fi, &res))) {
             bool got = false;
+            if (cfg.drawCursor) {
+                if (fi.LastMouseUpdateTime.QuadPart > 0) {
+                    cursorVisible = fi.PointerPosition.Visible != FALSE;
+                    cursorPos = fi.PointerPosition.Position;
+                }
+                if (fi.PointerShapeBufferSize > 0) {
+                    std::vector<uint8_t> shapeBuf(fi.PointerShapeBufferSize);
+                    UINT req = 0;
+                    DXGI_OUTDUPL_POINTER_SHAPE_INFO sinfo{};
+                    if (SUCCEEDED(dup->GetFramePointerShape((UINT)shapeBuf.size(), shapeBuf.data(), &req, &sinfo))) {
+                        std::vector<uint32_t> cBgra;
+                        int cw = 0, ch = 0;
+                        if (BuildCursorBgra(shapeBuf, sinfo, cBgra, cw, ch))
+                            UpdateCursorTexture(cBgra, cw, ch);
+                    }
+                }
+            }
             if (fi.LastPresentTime.QuadPart != 0 && res) {
                 ComPtr<ID3D11Texture2D> desktopTex;
                 if (SUCCEEDED(res.As(&desktopTex)) && desktopTex) {
@@ -666,8 +736,10 @@ struct Recorder::Impl {
                 }
             }
             dup->ReleaseFrame();
+            if (cfg.drawCursor && !cursorHasShape) SeedCursorFromSystem();
             if (got) return true;
         }
+        if (cfg.drawCursor && !cursorHasShape) SeedCursorFromSystem();
         // Static desktop fallback: seed initial cropBgra once via GDI BitBlt -> UpdateSubresource.
         HDC screen = GetDC(nullptr);
         if (!screen) return false;
