@@ -22,6 +22,30 @@ using ImagePtr = std::shared_ptr<Image>;
 extern HINSTANCE g_inst;
 extern HWND g_main;
 extern HICON g_icon;
+
+inline void ShowCaptureWindow(HWND window) {
+    SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    ShowWindow(window, SW_SHOW);
+    SetForegroundWindow(window);
+    HWND foreground = GetForegroundWindow();
+    if (foreground && foreground != window) {
+        DWORD current = GetCurrentThreadId();
+        DWORD previous = GetWindowThreadProcessId(foreground, nullptr);
+        // Only share queues for the activation fallback when the other UI is responding.
+        DWORD_PTR response;
+        if (previous && previous != current &&
+            SendMessageTimeoutW(foreground, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 40, &response) &&
+            AttachThreadInput(current, previous, TRUE)) {
+            BringWindowToTop(window);
+            SetForegroundWindow(window);
+            SetFocus(window);
+            AttachThreadInput(current, previous, FALSE);
+            return;
+        }
+    }
+    SetFocus(window);
+}
+
 void RunOnMain(std::function<void()> fn);   // safe from any thread
 void TrimMemory();
 void Log(const wchar_t* fmt, ...);

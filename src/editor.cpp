@@ -4863,18 +4863,7 @@ bool RegionCapture(ImagePtr screen, RECT vs, Image& out, RECT& rect) {
         e->gripDX = e->gripDY = 0;  // remembered spot is off the current screens
         e->LayoutAll();
     }
-    SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-    ShowWindow(h, SW_SHOW);
-    {
-        HWND fg = GetForegroundWindow();
-        DWORD curTid = GetCurrentThreadId();
-        DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-        bool attached = (fgTid && fgTid != curTid) ? (AttachThreadInput(curTid, fgTid, TRUE) != FALSE) : false;
-        BringWindowToTop(h);
-        SetForegroundWindow(h);
-        SetFocus(h);
-        if (attached) AttachThreadInput(curTid, fgTid, FALSE);
-    }
+    ShowCaptureWindow(h);
     SetTimer(h, 2, e->o.showFps ? 16 : 50, nullptr);
     // Hotkeys keep working in here: a nested capture (a screenshot of this screen) runs on top.
     MSG msg;

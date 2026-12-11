@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -606,6 +607,9 @@ struct SettingsDlg {
 };
 
 SettingsDlg* g_sd = nullptr;
+// The hook can run while the UI is constructing or destroying this dialog.
+std::mutex g_hookDialogMutex;
+SettingsDlg* g_hookDialog = nullptr;
 
 bool BrowseFolder(HWND owner, std::wstring& path) {
     IFileDialog* pfd = nullptr;
@@ -914,6 +918,10 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         break;
     }
     case WM_NCDESTROY:
+        {
+            std::lock_guard lock(g_hookDialogMutex);
+            g_hookDialog = nullptr;
+        }
         delete g_sd;
         g_sd = nullptr;
         return 0;
@@ -924,18 +932,22 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }  // namespace
 
 bool SettingsDialogTryCaptureKey(unsigned mods, unsigned vk) {
-    SettingsDlg* d = g_sd;
-    if (!d || !d->hwnd || d->recordingHk.load(std::memory_order_relaxed) < 0) return false;
-    if (GetForegroundWindow() != d->hwnd) return false;
     if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
         vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
         vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
         vk == VK_LWIN || vk == VK_RWIN) {
         return false;
     }
-    int idx = d->recordingHk.exchange(-1);
-    if (idx < 0) return false;
-    auto aliveFlag = d->alive;
+    int idx;
+    std::shared_ptr<std::atomic_bool> aliveFlag;
+    {
+        std::lock_guard lock(g_hookDialogMutex);
+        SettingsDlg* d = g_hookDialog;
+        if (!d || d->recordingHk.load() < 0 || GetForegroundWindow() != d->hwnd) return false;
+        idx = d->recordingHk.exchange(-1);
+        if (idx < 0) return false;
+        aliveFlag = d->alive;
+    }
     RunOnMain([aliveFlag, idx, mods, vk] {
         if (!aliveFlag->load() || !g_sd || !IsWindow(g_sd->hwnd)) return;
         if (vk != VK_ESCAPE) g_sd->SaveHotkey(idx, HotkeyIniText(mods, vk));
@@ -1006,6 +1018,10 @@ void OpenSettingsDialog(SettingsTab initialTab) {
         return;
     }
     g_sd->hwnd = h;
+    {
+        std::lock_guard lock(g_hookDialogMutex);
+        g_hookDialog = g_sd;
+    }
     BOOL dark = TRUE;
     DwmSetWindowAttribute(h, 20, &dark, sizeof(dark));
     g_sd->BuildTab();
