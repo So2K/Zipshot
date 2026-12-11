@@ -404,6 +404,7 @@ Image CaptureRect(RECT r, bool cursor) {
     Image img;
     int w = r.right - r.left, h = r.bottom - r.top;
     if (w <= 0 || h <= 0) return img;
+    ReleaseCaptureBallast();  // hand the pre-faulted pages to the image allocation below
     if (CaptureDda(r, img)) {
         if (cursor) OverlayCursor(img, r);
         return img;

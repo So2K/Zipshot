@@ -1080,6 +1080,91 @@ void ApplyProcessPriority() {
     SetPriorityClass(GetCurrentProcess(), high ? HIGH_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
 }
 
+// Capture residency. When other processes exhaust RAM, Windows trims an idle Zipshot to the
+// page file, and the next hotkey first pages code/D3D/D2D back in and then has to evict someone
+// else's dirty pages to get ~30 MB for the screen image: 0.3-0.8 s instead of ~40 ms.
+// 1) A hard minimum working set keeps every page Zipshot has touched resident (the hot path stays
+//    in RAM after the first capture). 2) A touched "ballast" block the size of two virtual-screen
+//    images is held while idle and freed right before a grab, so the image allocation takes pages
+//    from the free list instantly. It is re-armed in the background after the capture finishes.
+namespace {
+std::mutex g_resMu;
+void* g_ballast = nullptr;
+size_t g_ballastBytes = 0;
+size_t g_hardMin = 0;
+std::atomic<bool> g_rearmQueued{false};
+
+bool EnablePrivilege(const wchar_t* name) {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return false;
+    TOKEN_PRIVILEGES tp{};
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    bool ok = LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid) &&
+              AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), nullptr, nullptr) &&
+              GetLastError() == ERROR_SUCCESS;
+    CloseHandle(tok);
+    return ok;
+}
+
+size_t BallastTarget() {
+    RECT vs = VirtualScreen();
+    size_t px = (size_t)std::max<LONG>(vs.right - vs.left, 1) * (size_t)std::max<LONG>(vs.bottom - vs.top, 1);
+    return std::min<size_t>(px * 4 * 2, (size_t)512 << 20);
+}
+
+void ArmBallastLocked() {
+    if (g_ballast) return;
+    size_t bytes = BallastTarget();
+    void* p = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!p) return;
+    volatile BYTE* b = (volatile BYTE*)p;
+    for (size_t i = 0; i < bytes; i += 4096) b[i] = 1;  // fault every page in now, while idle
+    g_ballast = p;
+    g_ballastBytes = bytes;
+}
+}  // namespace
+
+void InitCaptureResidency() {
+    bool priv = EnablePrivilege(SE_INC_WORKING_SET_NAME);
+    MEMORY_PRIORITY_INFORMATION mp{MEMORY_PRIORITY_NORMAL};
+    SetProcessInformation(GetCurrentProcess(), ProcessMemoryPriority, &mp, sizeof(mp));
+    PROCESS_POWER_THROTTLING_STATE pt{PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                                      PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0};  // never EcoQoS
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pt, sizeof(pt));
+    std::lock_guard<std::mutex> lk(g_resMu);
+    ArmBallastLocked();
+    // Floor = ballast (later reused by the screen image) + 160 MB for code, D3D11/D2D and UI.
+    g_hardMin = g_ballastBytes + ((size_t)160 << 20);
+    BOOL ws = SetProcessWorkingSetSizeEx(GetCurrentProcess(), g_hardMin, g_hardMin + ((size_t)2048 << 20),
+                                         QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+    Log(L"residency: privilege=%d hard-min=%zu MB ws=%d (err %lu) ballast=%zu MB", priv ? 1 : 0,
+        g_hardMin >> 20, ws ? 1 : 0, ws ? 0ul : GetLastError(), g_ballastBytes >> 20);
+}
+
+// Called by CaptureRect before it allocates the screen image.
+void ReleaseCaptureBallast() {
+    std::lock_guard<std::mutex> lk(g_resMu);
+    if (!g_ballast) return;
+    VirtualFree(g_ballast, 0, MEM_RELEASE);
+    g_ballast = nullptr;
+    g_ballastBytes = 0;
+}
+
+// Called from TrimMemory once a capture is done: re-arm a few seconds later, off the UI thread.
+void QueueCaptureBallastRearm() {
+    if (g_hardMin == 0 || g_rearmQueued.exchange(true)) return;
+    std::thread([] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        Sleep(3000);
+        {
+            std::lock_guard<std::mutex> lk(g_resMu);
+            ArmBallastLocked();
+        }
+        g_rearmQueued = false;
+    }).detach();
+}
+
 bool ElevatedAutostartEnabled() {
     return LoginTask(LoginTaskAction::Query) == S_OK;
 }
@@ -1110,6 +1195,7 @@ void RunOnMain(std::function<void()> fn) {
 
 void TrimMemory() {
     ReleaseCaptureStaging();
+    QueueCaptureBallastRearm();
 }
 
 std::wstring ExeDir() {
@@ -1266,8 +1352,11 @@ acquired_singleton:
         if (imported) SetSettingBool(L"ShareXImported", true);
     }
     LoadSettings();
-    if (!test) ApplyProcessPriority();
-    g_icon = LoadAppIcon(GetSystemMetrics(SM_CXSMICON));
+    if (!test) {
+        ApplyProcessPriority();
+        InitCaptureResidency();
+    }
+    g_icon =LoadAppIcon(GetSystemMetrics(SM_CXSMICON));
     if (!g_icon) g_icon = MakeIcon(GetSystemMetrics(SM_CXSMICON));
 
     WNDCLASSW wc{};
