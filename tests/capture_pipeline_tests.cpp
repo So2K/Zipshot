@@ -108,6 +108,8 @@ void OpenSettingsDialog(SettingsTab) { Forbidden(); }
 bool SettingsDialogTryCaptureKey(unsigned, unsigned) { return false; }
 void SettingsDialogRefresh() {}
 void ReleaseCaptureStaging() {}
+size_t ArmCaptureBallast() { return 0; }
+void ReleaseCaptureBallast() {}
 void ShutdownCaptureDda() {}
 namespace gpu_recorder {
 struct Recorder::Impl {};

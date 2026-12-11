@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 
 using Microsoft::WRL::ComPtr;
 
@@ -380,6 +381,37 @@ void OverlayCursor(Image& img, RECT r) {
 }
 
 }  // namespace
+
+// Pre-faulted "ballast" the size of two virtual-screen images (see InitCaptureResidency in app.cpp).
+// Held while idle; freed right before a grab so the image allocation takes free pages instantly.
+namespace {
+std::mutex g_ballastMu;
+void* g_ballast = nullptr;
+size_t g_ballastBytes = 0;
+}  // namespace
+
+size_t ArmCaptureBallast() {
+    std::lock_guard<std::mutex> lk(g_ballastMu);
+    if (g_ballast) return g_ballastBytes;
+    RECT vs = VirtualScreen();
+    size_t px = (size_t)std::max<LONG>(vs.right - vs.left, 1) * (size_t)std::max<LONG>(vs.bottom - vs.top, 1);
+    size_t bytes = std::min<size_t>(px * 4 * 2, (size_t)512 << 20);
+    void* p = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!p) return 0;
+    volatile BYTE* b = (volatile BYTE*)p;
+    for (size_t i = 0; i < bytes; i += 4096) b[i] = 1;  // fault every page in now, while idle
+    g_ballast = p;
+    g_ballastBytes = bytes;
+    return bytes;
+}
+
+void ReleaseCaptureBallast() {
+    std::lock_guard<std::mutex> lk(g_ballastMu);
+    if (!g_ballast) return;
+    VirtualFree(g_ballast, 0, MEM_RELEASE);
+    g_ballast = nullptr;
+    g_ballastBytes = 0;
+}
 
 void ReleaseCaptureStaging() {
     for (auto& da : g_dda) {
