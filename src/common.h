@@ -74,6 +74,9 @@ RECT VirtualScreen();
 Image CaptureRect(RECT r, bool cursor);      // r in virtual-screen pixels
 HBITMAP CreateDib(int w, int h, void** bits); // 32bpp top-down
 void ReleaseCaptureStaging();                 // frees idle D3D11 staging RAM & warm duplications
+void InitCaptureResidency();                  // app.cpp: hard min working set + pre-faulted image ballast
+void ReleaseCaptureBallast();                 // app.cpp: free the ballast right before a grab
+void QueueCaptureBallastRearm();              // app.cpp: re-arm the ballast after a capture
 void ShutdownCaptureDda();                    // clean D3D11/DXGI teardown before process exit
 std::vector<RECT> VisibleWindowRects();      // z-order, top first
 struct WindowRect { HWND hwnd; RECT rect; };
