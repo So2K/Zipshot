@@ -4,7 +4,7 @@
 
 namespace updater {
 
-inline constexpr const wchar_t* kAppVersion = L"1.4.0";
+inline constexpr const wchar_t* kAppVersion = L"1.4.1";
 inline constexpr const wchar_t* kRepo = L"So2K/Zipshot";
 
 enum class AssetKind { None, StandaloneExe, InstallerExe, PortableZip };
