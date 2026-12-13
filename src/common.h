@@ -134,6 +134,7 @@ bool RegionCapture(ImagePtr screen, RECT vs, Image& out, RECT& rect);
 
 // overlay.cpp (region pick for recordings)
 bool SelectRegion(const Image& screen, RECT vs, RECT& out, bool forRecording);
+bool SelectRegions(const Image& screen, RECT vs, std::vector<RECT>& out, bool forRecording);
 bool DumpOverlayTest(const Image& screen, RECT vs, POINT cursor, RECT sel, const std::wstring& outPng);
 
 // colorpicker.cpp: modern popup colour picker anchored at `at` (screen px). rgba in 0..1; false if cancelled.
@@ -156,4 +157,5 @@ void ShowToast(ImagePtr img, const std::wstring& path, const std::wstring& title
 bool RecorderActive();
 bool RecorderBusy();
 void RecorderStart(RECT r, bool gif);
+void RecorderStartMulti(const std::vector<RECT>& regions, bool gif);
 void RecorderStop();

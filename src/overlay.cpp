@@ -9,6 +9,13 @@ namespace {
 constexpr int kMagCells = 15;  // odd, so there is a centre pixel
 constexpr int kMagCell = 8;
 constexpr int kMagSize = kMagCells * kMagCell;
+constexpr size_t kMaxMultiRegions = 4;
+constexpr COLORREF kCamColors[kMaxMultiRegions] = {
+    RGB(0, 168, 255),    // CAM 1: cyan-blue
+    RGB(46, 204, 113),   // CAM 2: emerald
+    RGB(255, 159, 26),   // CAM 3: orange
+    RGB(175, 105, 255),  // CAM 4: purple
+};
 
 struct Overlay {
     HWND hwnd = nullptr;
@@ -27,8 +34,11 @@ struct Overlay {
     RECT hover{};
     bool hasHover = false;
     bool forRecording = false;
+    bool multiMode = false;
     bool done = false, ok = false;
     RECT result{};
+    std::vector<RECT> pinned;   // client coords
+    std::vector<RECT> results;  // virtual screen coords
     std::vector<RECT> lastDirty;
 
     bool Init(const Image& screen, RECT v) {
@@ -83,11 +93,25 @@ struct Overlay {
         return false;
     }
 
-    RECT LabelRect(const RECT& r) const {
-        RECT l{r.left, r.top - 24, r.left + 110, r.top - 2};
+    RECT LabelRect(const RECT& r, int width = 110) const {
+        RECT l{r.left, r.top - 24, r.left + width, r.top - 2};
         if (l.top < 0) OffsetRect(&l, 0, 26);
         if (l.right > W) OffsetRect(&l, W - l.right, 0);
         return l;
+    }
+
+    RECT BannerRect() const {
+        POINT sp{cur.x + vs.left, cur.y + vs.top};
+        MONITORINFO mi{sizeof(mi)};
+        RECT mon{0, 0, W, H};
+        if (GetMonitorInfoW(MonitorFromPoint(sp, MONITOR_DEFAULTTONEAREST), &mi)) {
+            mon = mi.rcMonitor;
+            OffsetRect(&mon, -vs.left, -vs.top);
+        }
+        const int bw = std::min<int>(700, std::max<int>(260, (mon.right - mon.left) - 40));
+        const int bx = mon.left + ((mon.right - mon.left) - bw) / 2;
+        const int by = mon.top + 14;
+        return {bx, by, bx + bw, by + 30};
     }
 
     RECT MagRect() const {
@@ -104,22 +128,27 @@ struct Overlay {
         if (CurrentRect(r)) {
             InflateRect(&r, 3, 3);
             v.push_back(r);
-            RECT l = LabelRect(r);
-            InflateRect(&l, 1, 1);
+            RECT l = LabelRect(r, multiMode ? 170 : 110);
+            InflateRect(&l, 2, 2);
             v.push_back(l);
         }
         RECT m = MagRect();
         InflateRect(&m, 2, 2);
         v.push_back(m);
+        if (multiMode) {
+            RECT b = BannerRect();
+            InflateRect(&b, 2, 2);
+            v.push_back(b);
+        }
         return v;
     }
 
-    void Text(HDC dc, const wchar_t* s, RECT r) {
-        HBRUSH bg = CreateSolidBrush(RGB(24, 24, 28));
+    void Text(HDC dc, const wchar_t* s, RECT r, COLORREF bgCol = RGB(24, 24, 28), COLORREF fgCol = RGB(240, 240, 240)) {
+        HBRUSH bg = CreateSolidBrush(bgCol);
         FillRect(dc, &r, bg);
         DeleteObject(bg);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(240, 240, 240));
+        SetTextColor(dc, fgCol);
         HGDIOBJ of = SelectObject(dc, font);
         DrawTextW(dc, s, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(dc, of);
@@ -140,6 +169,22 @@ struct Overlay {
         int sv = SaveDC(dcBack);
         IntersectClipRect(dcBack, clip.left, clip.top, clip.right, clip.bottom);
         BitBlt(dcBack, clip.left, clip.top, clip.right - clip.left, clip.bottom - clip.top, dcDim, clip.left, clip.top, SRCCOPY);
+        // Draw already-pinned multi-cam regions first so active drag renders cleanly on top.
+        for (size_t i = 0; i < pinned.size(); ++i) {
+            const RECT& pr = pinned[i];
+            RECT bright;
+            if (IntersectRect(&bright, &pr, &clip))
+                BitBlt(dcBack, bright.left, bright.top, bright.right - bright.left, bright.bottom - bright.top, dcOrig,
+                       bright.left, bright.top, SRCCOPY);
+            COLORREF col = kCamColors[i % kMaxMultiRegions];
+            RECT outer = pr;
+            InflateRect(&outer, 1, 1);
+            Frame(dcBack, outer, RGB(0, 0, 0), 1);
+            Frame(dcBack, pr, col, 2);
+            wchar_t pbuf[64];
+            swprintf_s(pbuf, L"CAM %zu  %d × %d", i + 1, pr.right - pr.left, pr.bottom - pr.top);
+            Text(dcBack, pbuf, LabelRect(pr, 156), col, RGB(18, 20, 24));
+        }
         RECT r;
         if (CurrentRect(r)) {
             RECT bright;
@@ -148,15 +193,43 @@ struct Overlay {
                        bright.left, bright.top, SRCCOPY);
             RECT outer = r;
             InflateRect(&outer, 1, 1);
+            const bool altHeld = multiMode && (GetKeyState(VK_MENU) < 0);
             if (dragging) {
                 Frame(dcBack, outer, RGB(0, 0, 0), 1);
-                Frame(dcBack, r, RGB(255, 255, 255), 1);
+                COLORREF dcCol = (altHeld || !pinned.empty()) ? kCamColors[pinned.size() % kMaxMultiRegions] : RGB(255, 255, 255);
+                Frame(dcBack, r, dcCol, (altHeld || !pinned.empty()) ? 2 : 1);
             } else {
                 Frame(dcBack, r, forRecording ? RGB(235, 60, 60) : RGB(70, 160, 255), 2);
             }
-            wchar_t buf[48];
-            swprintf_s(buf, L"%d × %d", r.right - r.left, r.bottom - r.top);
-            Text(dcBack, buf, LabelRect(r));
+            wchar_t buf[64];
+            if (multiMode && (altHeld || !pinned.empty()) && pinned.size() < kMaxMultiRegions) {
+                swprintf_s(buf, L"CAM %zu  %d × %d", pinned.size() + 1, r.right - r.left, r.bottom - r.top);
+                Text(dcBack, buf, LabelRect(r, 156));
+            } else {
+                swprintf_s(buf, L"%d × %d", r.right - r.left, r.bottom - r.top);
+                Text(dcBack, buf, LabelRect(r));
+            }
+        }
+        if (multiMode) {
+            RECT br = BannerRect();
+            RECT bi;
+            if (IntersectRect(&bi, &br, &clip)) {
+                wchar_t hint[160];
+                if (pinned.empty()) {
+                    swprintf_s(hint, L"%s",
+                               Tr(L"Alt + выделить: несколько камер (до 4)  •  Обычное выделение: старт (можно на 2 экрана)",
+                                  L"Alt + drag: add multiple cameras (up to 4)  •  Normal drag: start (cross-monitor OK)"));
+                } else {
+                    swprintf_s(hint, L"%s (%zu/%zu)  •  %s",
+                               Tr(L"Камер выбрано", L"Cameras pinned"), pinned.size(), kMaxMultiRegions,
+                               Tr(L"Alt+драг: ещё  •  Enter / драг без Alt: Старт  •  ПКМ / Backspace: убрать",
+                                  L"Alt+drag: add  •  Enter / drag without Alt: Start  •  RMB / Backspace: undo"));
+                }
+                Frame(dcBack, br, pinned.empty() ? RGB(70, 75, 86) : kCamColors[(pinned.size() - 1) % kMaxMultiRegions], 1);
+                RECT inner = br;
+                InflateRect(&inner, -1, -1);
+                Text(dcBack, hint, inner, RGB(22, 24, 30), RGB(240, 244, 250));
+            }
         }
         // Magnifier (rendered from bounds-checked origBits: zero GetPixel syscalls, clean at monitor borders)
         RECT m = MagRect();
@@ -237,7 +310,7 @@ struct Overlay {
             int s = std::max(std::abs(end.x - anchor.x), std::abs(end.y - anchor.y));
             end.x = anchor.x + (end.x >= anchor.x ? s : -s);
             end.y = anchor.y + (end.y >= anchor.y ? s : -s);
-        } else if (GetKeyState(VK_MENU) < 0) {
+        } else if (!multiMode && GetKeyState(VK_MENU) < 0) {
             static constexpr int kSnap[5][2] = {{426, 240}, {640, 360}, {854, 480}, {1280, 720}, {1920, 1080}};
             int w = std::abs(end.x - anchor.x) + 1, h = std::abs(end.y - anchor.y) + 1;
             int best = 30 * 30, found = -1;
@@ -260,7 +333,31 @@ struct Overlay {
         ok = accept && r.right - r.left >= 2 && r.bottom - r.top >= 2;
         result = r;
         OffsetRect(&result, vs.left, vs.top);
+        results.clear();
+        if (ok) results.push_back(result);
         done = true;
+    }
+
+    void FinishMulti(bool accept) {
+        results.clear();
+        if (accept) {
+            for (RECT pr : pinned) {
+                if (pr.right - pr.left >= 16 && pr.bottom - pr.top >= 16) {
+                    OffsetRect(&pr, vs.left, vs.top);
+                    results.push_back(pr);
+                }
+            }
+        }
+        ok = !results.empty();
+        if (ok) result = results.front();
+        done = true;
+    }
+
+    void RepaintAll() {
+        if (!hwnd) return;
+        lastDirty = DirtyRects();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        UpdateWindow(hwnd);
     }
 };
 
@@ -307,6 +404,31 @@ LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         o->dragging = false;
         ReleaseCapture();
         bool click = std::abs(o->cur.x - o->anchor.x) < 4 && std::abs(o->cur.y - o->anchor.y) < 4;
+        RECT chosen{};
+        bool valid = false;
+        if (click && o->hasHover) {
+            chosen = o->hover;
+            valid = (chosen.right - chosen.left >= 16 && chosen.bottom - chosen.top >= 16);
+        } else if (!click) {
+            chosen = o->sel;
+            valid = (chosen.right - chosen.left >= 16 && chosen.bottom - chosen.top >= 16);
+        }
+        if (o->multiMode && GetKeyState(VK_MENU) < 0) {
+            if (valid && o->pinned.size() < kMaxMultiRegions) {
+                o->pinned.push_back(chosen);
+                o->UpdateHover();
+                o->RepaintAll();
+            } else {
+                o->UpdateHover();
+                o->Update();
+            }
+            return 0;
+        }
+        if (o->multiMode && !o->pinned.empty()) {
+            if (valid && o->pinned.size() < kMaxMultiRegions) o->pinned.push_back(chosen);
+            o->FinishMulti(true);
+            return 0;
+        }
         if (click && o->hasHover) o->Finish(true, o->hover);
         else o->Finish(!click, o->sel);
         return 0;
@@ -317,6 +439,10 @@ LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             o->dragging = false;
             o->UpdateHover();
             o->Update();
+        } else if (o->multiMode && !o->pinned.empty()) {
+            o->pinned.pop_back();
+            o->UpdateHover();
+            o->RepaintAll();
         } else {
             o->Finish(false, {});
         }
@@ -324,9 +450,17 @@ LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
         if (w == VK_ESCAPE || w == VK_F4) o->Finish(false, {});
-        else if (w == VK_RETURN && !o->dragging) {
-            RECT r{0, 0, o->W, o->H};
-            o->Finish(true, o->hasHover ? o->hover : r);
+        else if (w == VK_BACK && !o->dragging && o->multiMode && !o->pinned.empty()) {
+            o->pinned.pop_back();
+            o->UpdateHover();
+            o->RepaintAll();
+        } else if ((w == VK_RETURN || (w == VK_SPACE && o->multiMode && !o->pinned.empty())) && !o->dragging) {
+            if (o->multiMode && !o->pinned.empty()) {
+                o->FinishMulti(true);
+            } else {
+                RECT r{0, 0, o->W, o->H};
+                o->Finish(true, o->hasHover ? o->hover : r);
+            }
         } else if (w == VK_LEFT || w == VK_RIGHT || w == VK_UP || w == VK_DOWN) {
             int step = GetKeyState(VK_SHIFT) < 0 ? 10 : 1;
             int dx = w == VK_LEFT ? -step : w == VK_RIGHT ? step : 0;
@@ -379,12 +513,13 @@ const wchar_t* RegisterOverlayClass() {
 
 }  // namespace
 
-bool SelectRegion(const Image& screen, RECT vs, RECT& out, bool forRecording) {
+bool SelectRegionsImpl(const Image& screen, RECT vs, std::vector<RECT>& out, bool forRecording, bool multiMode) {
     LARGE_INTEGER f, t0, t1;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&t0);
     Overlay o;
     o.forRecording = forRecording;
+    o.multiMode = multiMode;
     if (!o.Init(screen, vs)) return false;
     GetCursorPos(&o.cur);
     o.cur.x -= vs.left;
@@ -409,8 +544,19 @@ bool SelectRegion(const Image& screen, RECT vs, RECT& out, bool forRecording) {
         DispatchMessageW(&msg);
     }
     if (IsWindow(o.hwnd)) DestroyWindow(o.hwnd);
-    out = o.result;
-    return o.ok;
+    out = std::move(o.results);
+    return o.ok && !out.empty();
+}
+
+bool SelectRegions(const Image& screen, RECT vs, std::vector<RECT>& out, bool forRecording) {
+    return SelectRegionsImpl(screen, vs, out, forRecording, forRecording);
+}
+
+bool SelectRegion(const Image& screen, RECT vs, RECT& out, bool forRecording) {
+    std::vector<RECT> all;
+    if (!SelectRegionsImpl(screen, vs, all, forRecording, false)) return false;
+    out = all.front();
+    return true;
 }
 
 bool DumpOverlayTest(const Image& screen, RECT vs, POINT cursor, RECT sel, const std::wstring& outPng) {

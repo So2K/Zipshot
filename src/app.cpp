@@ -436,12 +436,15 @@ void CaptureRegion(bool record, bool gif) {
     RECT vs = VirtualScreen();
     std::wstring path = record ? L"" : NewOutputPath(L"png");
     RECT sel{};
+    std::vector<RECT> sels;
     bool ok;
     {
         auto screen = std::make_shared<Image>(CaptureRect(vs, false));
         QueryPerformanceCounter(&t1);
         Log(L"region: screen grabbed in %.1f ms", (t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart);
-        if (record) {
+        if (record && !gif) {
+            ok = SelectRegions(*screen, vs, sels, true);
+        } else if (record) {
             ok = SelectRegion(*screen, vs, sel, true);
         } else {
             Image out;
@@ -454,7 +457,11 @@ void CaptureRegion(bool record, bool gif) {
         }
     }
     --depth;
-    if (ok && record) RecorderStart(sel, gif);
+    if (ok && record) {
+        if (!gif && sels.size() > 1) RecorderStartMulti(sels, false);
+        else if (!gif && !sels.empty()) RecorderStart(sels.front(), false);
+        else RecorderStart(sel, gif);
+    }
     TrimMemory();
 }
 

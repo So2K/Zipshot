@@ -349,6 +349,8 @@ struct Recorder::Impl {
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&fac)))) return false;
 
         ComPtr<IDXGIAdapter1> foundAdapter;
+        ComPtr<IDXGIAdapter1> firstAdapter;
+        ComPtr<IDXGIOutput1> firstOutput;
         foundOutput.Reset();
         for (UINT ai = 0;; ++ai) {
             ComPtr<IDXGIAdapter1> ad;
@@ -356,6 +358,13 @@ struct Recorder::Impl {
             for (UINT oi = 0;; ++oi) {
                 ComPtr<IDXGIOutput> out;
                 if (ad->EnumOutputs(oi, &out) == DXGI_ERROR_NOT_FOUND) break;
+                if (!firstAdapter) {
+                    ComPtr<IDXGIOutput1> out1;
+                    if (SUCCEEDED(out.As(&out1))) {
+                        firstAdapter = ad;
+                        firstOutput = out1;
+                    }
+                }
                 DXGI_OUTPUT_DESC desc{};
                 if (SUCCEEDED(out->GetDesc(&desc)) && EqualRect(&desc.DesktopCoordinates, &cfg.monitor)) {
                     if (SUCCEEDED(out.As(&foundOutput))) {
@@ -365,6 +374,10 @@ struct Recorder::Impl {
                 }
             }
             if (foundOutput) break;
+        }
+        if ((!foundAdapter || !foundOutput) && (cfg.forceGdi || cfg.syntheticMotion)) {
+            foundAdapter = firstAdapter;
+            foundOutput = firstOutput;
         }
         if (!foundAdapter || !foundOutput) return false;
 
@@ -388,10 +401,15 @@ struct Recorder::Impl {
         if (SUCCEEDED(dev.As(&dxgiDev))) dxgiDev->SetGPUThreadPriority(7);
 
         if (!cfg.syntheticMotion) {
-            hr = foundOutput->DuplicateOutput(dev.Get(), &dup);
-            if (FAILED(hr) || !dup) {
-                Log(L"gpu_recorder: DuplicateOutput failed hr=0x%08X, using GDI -> GPU NVENC path", (unsigned)hr);
+            if (cfg.forceGdi) {
+                Log(L"gpu_recorder: cross-monitor region, using GDI -> GPU NVENC path");
                 if (!InitGdiFallback()) return false;
+            } else {
+                hr = foundOutput->DuplicateOutput(dev.Get(), &dup);
+                if (FAILED(hr) || !dup) {
+                    Log(L"gpu_recorder: DuplicateOutput failed hr=0x%08X, using GDI -> GPU NVENC path", (unsigned)hr);
+                    if (!InitGdiFallback()) return false;
+                }
             }
         }
         return InitVideoProcessor();
@@ -915,7 +933,10 @@ bool Recorder::Start(const std::wstring& outMp4Path, const Config& cfg) {
 
             LARGE_INTEGER freq{}, qpcStart{};
             QueryPerformanceFrequency(&freq);
-            if (!impl_->cfg.syntheticMotion && !impl_->useGdi) {
+            if (impl_->cfg.syncStartQpc > 0) {
+                // Multi-cam synchronized epoch: every camera locks to the exact same CFR frame grid.
+                qpcStart.QuadPart = impl_->cfg.syncStartQpc;
+            } else if (!impl_->cfg.syntheticMotion && !impl_->useGdi) {
                 // Phase-lock capture grid +1.5 ms after DWM VSync so every pacing tick lands right after a fresh frame.
                 DwmFlush();
                 QueryPerformanceCounter(&qpcStart);

@@ -22,6 +22,8 @@ struct Config {
     bool drawCursor = true;
     bool adaptiveThrottle = true;  // step down FPS if GPU 3D load stalls VideoProcessor/encoder
     bool syntheticMotion = false;  // self-test mode: render QPC-timed motion directly into cropBgra
+    bool forceGdi = false;         // cross-monitor region: capture virtual desktop via GDI, encode on GPU NVENC
+    LONGLONG syncStartQpc = 0;     // shared QPC epoch for multi-cam frame-accurate synchronization
 };
 
 // Native zero-copy screen recorder:

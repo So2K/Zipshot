@@ -84,8 +84,19 @@ struct Rec {
     bool busy = false;    // joining/converting after stop
     bool gif = false;
     bool aborted = false;
+    bool spanMultiMonitor = false;
     RState state = RS_Waiting;
     RECT r{}, monitor{};
+    struct CamSlot {
+        RECT r{};
+        RECT monitor{};
+        bool spanMulti = false;
+        std::wstring tempMp4;
+        std::wstring outMp4;
+        std::shared_ptr<gpu_recorder::Recorder> gpuRec;
+        HWND frame = nullptr;
+    };
+    std::vector<CamSlot> cams;      // non-empty only for synchronized multi-cam recording (2..4 regions)
     Proc cur;                       // ffmpeg writing the current segment
     std::vector<Proc> closing;      // segments told to finish (pause), joined on stop
     std::vector<std::wstring> segs; // segment files in order
@@ -198,6 +209,57 @@ bool NormalizeRecordingRect(RECT& r, const RECT& monitor) {
     r.right = r.left + width;
     r.bottom = r.top + height;
     return true;
+}
+
+RECT VirtualDesktopRect() {
+    int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    return {x, y, x + w, y + h};
+}
+
+// Resolves a user-selected rect to either its single containing monitor (zero-copy DXGI DDA)
+// or the full virtual desktop (cross-monitor GDI -> GPU NVENC) when spanning 2+ displays.
+bool ResolveRecordingRegion(RECT& r, RECT& outMonitor, bool& outSpanMulti) {
+    outSpanMulti = false;
+    POINT c{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+    MONITORINFO mi{sizeof(mi)};
+    if (!GetMonitorInfoW(MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST), &mi)) return false;
+    const bool insideSingle = r.left >= mi.rcMonitor.left && r.top >= mi.rcMonitor.top &&
+                              r.right <= mi.rcMonitor.right && r.bottom <= mi.rcMonitor.bottom;
+    if (insideSingle) {
+        if (!NormalizeRecordingRect(r, mi.rcMonitor)) return false;
+        outMonitor = mi.rcMonitor;
+        return true;
+    }
+    RECT vs = VirtualDesktopRect();
+    if (vs.right - vs.left >= 16 && vs.bottom - vs.top >= 16) {
+        RECT clamped = r;
+        if (NormalizeRecordingRect(clamped, vs)) {
+            // Check whether after clamping to virtual screen it actually spans beyond one monitor.
+            const bool spans = clamped.left < mi.rcMonitor.left || clamped.top < mi.rcMonitor.top ||
+                               clamped.right > mi.rcMonitor.right || clamped.bottom > mi.rcMonitor.bottom;
+            r = clamped;
+            if (spans) {
+                outMonitor = vs;
+                outSpanMulti = true;
+                return true;
+            }
+            outMonitor = mi.rcMonitor;
+            return true;
+        }
+    }
+    if (!NormalizeRecordingRect(r, mi.rcMonitor)) return false;
+    outMonitor = mi.rcMonitor;
+    return true;
+}
+
+std::wstring MakeCamOutputPath(const std::wstring& baseOut, size_t camIndex) {
+    size_t dot = baseOut.find_last_of(L'.');
+    size_t slash = baseOut.find_last_of(L"\\/");
+    if (dot == std::wstring::npos || (slash != std::wstring::npos && dot < slash)) dot = baseOut.size();
+    return baseOut.substr(0, dot) + L"_cam" + std::to_wstring(camIndex + 1) + baseOut.substr(dot);
 }
 
 void BuildVariants(RECT mon, DdaTarget ddaTarget) {
@@ -324,18 +386,22 @@ void ToggleFollow() {
     Redraw();
 }
 
-// Border like ShareX's ScreenRecordForm: yellow while waiting/counting down/paused, red (GIF: orange) while recording.
-// During the start delay the remaining seconds are shown big in the middle.
-void DrawFrame() {
-    if (!g.frame) return;
-    RECT fr = g.r;
+constexpr uint32_t kMultiCamArgb[4] = {
+    0xFF00A8FFu,  // CAM 1: cyan-blue
+    0xFF2ECC71u,  // CAM 2: emerald
+    0xFFFF9F1Au,  // CAM 3: orange
+    0xFFAF69FFu,  // CAM 4: purple
+};
+
+void DrawOneFrame(HWND hwnd, RECT region, uint32_t color, const wchar_t* badge, bool showCountdown) {
+    if (!hwnd) return;
+    RECT fr = region;
     InflateRect(&fr, 3, 3);
     int w = fr.right - fr.left, h = fr.bottom - fr.top;
     void* bits = nullptr;
     HBITMAP bmp = CreateDib(w, h, &bits);
     if (!bmp || !bits) { if (bmp) DeleteObject(bmp); return; }
     auto* p = (uint32_t*)bits;
-    uint32_t color = g.state == RS_Recording ? (g.gif ? 0xFFFFB020u : 0xFFE53935u) : 0xFFF1C41Bu;
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
             bool edge = x < 2 || y < 2 || x >= w - 2 || y >= h - 2;
@@ -344,7 +410,26 @@ void DrawFrame() {
     HDC sdc = GetDC(nullptr);
     HDC mdc = CreateCompatibleDC(sdc);
     HGDIOBJ old = SelectObject(mdc, bmp);
-    if (g.state == RS_Countdown && g.shownCount > 0) {
+    if (badge && badge[0]) {
+        RECT box{4, 4, std::min(w - 4, 72), std::min(h - 4, 24)};
+        if (box.right > box.left + 12 && box.bottom > box.top + 10) {
+            HFONT f = CreateFontW(-13, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+            HGDIOBJ of = SelectObject(mdc, f);
+            COLORREF bgCol = RGB((color >> 16) & 255, (color >> 8) & 255, color & 255);
+            HBRUSH bg = CreateSolidBrush(bgCol);
+            FillRect(mdc, &box, bg);
+            DeleteObject(bg);
+            SetBkMode(mdc, TRANSPARENT);
+            SetTextColor(mdc, RGB(18, 20, 24));
+            DrawTextW(mdc, badge, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(mdc, of);
+            DeleteObject(f);
+            GdiFlush();
+            for (int y = std::max(0, (int)box.top); y < std::min(h, (int)box.bottom); ++y)
+                for (int x = std::max(0, (int)box.left); x < std::min(w, (int)box.right); ++x) p[(size_t)y * w + x] |= 0xFF000000u;
+        }
+    }
+    if (showCountdown && g.state == RS_Countdown && g.shownCount > 0) {
         std::wstring t = std::to_wstring(g.shownCount);
         int fh = std::clamp(std::min(w, h) / 3, 24, 160);
         HFONT f = CreateFontW(-fh, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
@@ -368,11 +453,27 @@ void DrawFrame() {
     POINT src{0, 0}, pos{fr.left, fr.top};
     SIZE sz{w, h};
     BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    UpdateLayeredWindow(g.frame, sdc, &pos, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
+    UpdateLayeredWindow(hwnd, sdc, &pos, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
     SelectObject(mdc, old);
     DeleteDC(mdc);
     ReleaseDC(nullptr, sdc);
     DeleteObject(bmp);
+}
+
+// Border like ShareX's ScreenRecordForm: yellow while waiting/counting down/paused, red (GIF: orange) while recording.
+// During the start delay the remaining seconds are shown big in the middle.
+void DrawFrame() {
+    if (!g.cams.empty()) {
+        for (size_t i = 0; i < g.cams.size(); ++i) {
+            uint32_t col = g.state == RS_Recording ? kMultiCamArgb[i % 4] : 0xFFF1C41Bu;
+            wchar_t badge[16];
+            swprintf_s(badge, L"CAM %zu", i + 1);
+            DrawOneFrame(g.cams[i].frame, g.cams[i].r, col, badge, true);
+        }
+        return;
+    }
+    uint32_t color = g.state == RS_Recording ? (g.gif ? 0xFFFFB020u : 0xFFE53935u) : 0xFFF1C41Bu;
+    DrawOneFrame(g.frame, g.r, color, nullptr, true);
 }
 
 enum PanelBtn { PB_Start, PB_Pause, PB_Stop, PB_Abort, PB_Follow, PB_Audio };
@@ -385,7 +486,7 @@ std::vector<std::pair<PanelBtn, RECT>> PanelButtons() {
     default: kinds = {PB_Pause, PB_Stop, PB_Abort}; break;
     }
     if (!g.gif) {
-        kinds.insert(kinds.begin(), PB_Follow);
+        if (g.cams.empty()) kinds.insert(kinds.begin(), PB_Follow);
         kinds.insert(kinds.begin(), PB_Audio);
     }
     RECT c;
@@ -548,11 +649,12 @@ LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 SelectObject(mdc, oldSmall);
             } else DrawTextW(mdc, PanelLabel(b.first), -1, &b.second, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
-        const wchar_t* status = g.state == RS_Waiting ? Tr(L"Ожидание", L"Waiting")
-                              : g.state == RS_Countdown ? Tr(L"Старт через", L"Starting in")
-                              : g.state == RS_Paused ? Tr(L"Пауза", L"Paused")
-                              : (g.gif ? L"\x25CF GIF" : L"\x25CF REC");
-        std::wstring t = std::wstring(L"  ") + status + L"  " + TimerText();
+        std::wstring statusStr = g.state == RS_Waiting ? Tr(L"Ожидание", L"Waiting")
+                               : g.state == RS_Countdown ? Tr(L"Старт через", L"Starting in")
+                               : g.state == RS_Paused ? Tr(L"Пауза", L"Paused")
+                               : !g.cams.empty() ? (std::wstring(L"\x25CF REC (") + std::to_wstring(g.cams.size()) + L" cam)")
+                               : (g.gif ? L"\x25CF GIF" : L"\x25CF REC");
+        std::wstring t = std::wstring(L"  ") + statusStr + L"  " + TimerText();
         SetTextColor(mdc, g.state == RS_Recording ? RGB(240, 240, 240) : RGB(241, 196, 27));
         RECT tr{0, 0, buttons.empty() ? c.right : buttons.front().second.left, c.bottom};
         DrawTextW(mdc, t.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -588,9 +690,19 @@ LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (w == kTimerTick) {
-            if (g.active && g.state == RS_Recording && g.usingGpuNative && g.gpuRec && g.gpuRec->Failed()) {
-                RecorderStop();
-                return 0;
+            if (g.active && g.state == RS_Recording && g.usingGpuNative) {
+                if (!g.cams.empty()) {
+                    bool anyFailed = false;
+                    for (const auto& cam : g.cams)
+                        if (cam.gpuRec && cam.gpuRec->Failed()) anyFailed = true;
+                    if (anyFailed) {
+                        RecorderStop();
+                        return 0;
+                    }
+                } else if (g.gpuRec && g.gpuRec->Failed()) {
+                    RecorderStop();
+                    return 0;
+                }
             }
             if (g.state == RS_Countdown) {
                 long left = (long)(g.countdownEnd - GetTickCount());
@@ -662,11 +774,21 @@ void CreateUi() {
         RegisterClassW(&wc);
         reg = true;
     }
-    g.frame = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                              L"ZipshotRecFrame", L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, g_inst, nullptr);
-    SetWindowDisplayAffinity(g.frame, WDA_EXCLUDEFROMCAPTURE);
-    DrawFrame();
-    ShowWindow(g.frame, SW_SHOWNOACTIVATE);
+    if (!g.cams.empty()) {
+        for (auto& cam : g.cams) {
+            cam.frame = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                                        L"ZipshotRecFrame", L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, g_inst, nullptr);
+            SetWindowDisplayAffinity(cam.frame, WDA_EXCLUDEFROMCAPTURE);
+            ShowWindow(cam.frame, SW_SHOWNOACTIVATE);
+        }
+        DrawFrame();
+    } else {
+        g.frame = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                                  L"ZipshotRecFrame", L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, g_inst, nullptr);
+        SetWindowDisplayAffinity(g.frame, WDA_EXCLUDEFROMCAPTURE);
+        DrawFrame();
+        ShowWindow(g.frame, SW_SHOWNOACTIVATE);
+    }
 
     HMONITOR mon = MonitorFromRect(&g.r, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{sizeof(mi)};
@@ -698,6 +820,9 @@ void DestroyUi() {
         UnregisterHotKey(g.panel, kFollowHotkey);
         g.followHotkey = false;
     }
+    for (auto& cam : g.cams) {
+        if (cam.frame) { DestroyWindow(cam.frame); cam.frame = nullptr; }
+    }
     if (g.frame) DestroyWindow(g.frame);
     if (g.panel) DestroyWindow(g.panel);
     if (g.panelFont) { DeleteObject(g.panelFont); g.panelFont = nullptr; }
@@ -713,6 +838,49 @@ void Redraw() {
 
 // Starts native zero-copy GPU recorder (preferred for MP4) or falls back to ffmpeg GPU/CPU cascade.
 bool StartSegment() {
+    if (!g.cams.empty()) {
+        LARGE_INTEGER freq{}, nowQpc{};
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&nowQpc);
+        // 80ms lead-in lets all N hardware encoders initialize and lock onto the exact same frame-0 QPC tick.
+        const LONGLONG sharedQpc = nowQpc.QuadPart + (freq.QuadPart * 80) / 1000;
+        size_t started = 0;
+        for (size_t i = 0; i < g.cams.size(); ++i) {
+            auto& cam = g.cams[i];
+            cam.tempMp4 = g.base + L"cam" + std::to_wstring(i + 1) + L".mp4";
+            DeleteFileW(cam.tempMp4.c_str());
+            gpu_recorder::Config gc{};
+            gc.region = cam.r;
+            gc.monitor = cam.monitor;
+            gc.fps = g.cfg.videoFps;
+            gc.quality = gpu_recorder::CqToMfQuality(g.cfg.nvencCq);
+            gc.maxHeight = g.cfg.maxHeight;
+            gc.drawCursor = g.cfg.cursor;
+            gc.adaptiveThrottle = true;
+            gc.forceGdi = cam.spanMulti;
+            gc.syncStartQpc = sharedQpc;
+            auto rec = std::make_shared<gpu_recorder::Recorder>();
+            if (rec->Start(cam.tempMp4, gc)) {
+                cam.gpuRec = rec;
+                g.segs.push_back(cam.tempMp4);
+                ++started;
+            } else {
+                Log(L"recorder: multi-cam %zu failed to start GPU recorder", i + 1);
+            }
+        }
+        if (started == 0) return false;
+        g.usingGpuNative = true;
+        if (g.audioMode != wasapi_audio::Mode::None) {
+            std::wstring wav = g.base + L"a" + std::to_wstring(g.audioSegs.size()) + L".wav";
+            DeleteFileW(wav.c_str());
+            g.audioRec = std::make_shared<wasapi_audio::Recorder>();
+            if (g.audioRec->Start(wav, g.audioMode, g.audioMuted, 0)) g.audioSegs.push_back(wav);
+        }
+        g.state = RS_Recording;
+        g.segStart = GetTickCount();
+        Redraw();
+        return true;
+    }
     const bool allowGpuNative = !g.gif && g.cfg.backend != L"ffmpeg" &&
                                 (g.cfg.audio.empty() || wasapi_audio::IsWasapiSetting(g.cfg.audio));
     if (allowGpuNative && g.segs.empty()) {
@@ -726,6 +894,7 @@ bool StartSegment() {
         gc.maxHeight = g.cfg.maxHeight;
         gc.drawCursor = g.cfg.cursor;
         gc.adaptiveThrottle = true;
+        gc.forceGdi = g.spanMultiMonitor;
         auto rec = std::make_shared<gpu_recorder::Recorder>();
         if (rec->Start(mp4, gc)) {
             g.gpuRec = rec;
@@ -981,14 +1150,15 @@ void RecorderStart(RECT r, bool gif) {
                     L"Zipshot", MB_ICONERROR);
         return;
     }
-    POINT c{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
-    MONITORINFO mi{sizeof(mi)};
-    if (!GetMonitorInfoW(MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST), &mi) || !NormalizeRecordingRect(r, mi.rcMonitor)) {
+    RECT targetMon{};
+    bool spanMulti = false;
+    if (!ResolveRecordingRegion(r, targetMon, spanMulti)) {
         MessageBoxW(nullptr, Tr(L"Выберите область внутри экрана.", L"Select a region inside a display."), L"Zipshot", MB_ICONERROR);
         return;
     }
     g.r = r;
-    g.monitor = mi.rcMonitor;
+    g.monitor = targetMon;
+    g.spanMultiMonitor = spanMulti;
     g.gif = gif;
     g.followEnabled = !gif && g.cfg.followCursor;
     g.audioMode = gif ? wasapi_audio::Mode::None : wasapi_audio::ParseMode(g.cfg.audio);
@@ -997,12 +1167,60 @@ void RecorderStart(RECT r, bool gif) {
     g.base = TempDir() + L"zipshot_rec_" + std::to_wstring(GetCurrentProcessId()) + L"_";
     DeleteFileW(LogPath().c_str());
     ReleaseCaptureStaging();  // Free any warm screenshot duplication before starting recorder!
-    BuildVariants(mi.rcMonitor, FindDdaTarget(mi.rcMonitor));
+    BuildVariants(targetMon, spanMulti ? DdaTarget{} : FindDdaTarget(targetMon));
     if (!g.cfg.audio.empty() && !gif) Log(L"recorder: audio source %s (%s %dk)", g.cfg.audio.c_str(), g.cfg.audioCodec.c_str(), g.cfg.audioBitrate);
     g.active = true;
     g.state = RS_Waiting;
     CreateUi();
     if (g.cfg.autoStart) BeginStart();  // else the panel waits for Start (ShareX ScreenRecordAutoStart off)
+}
+
+void RecorderStartMulti(const std::vector<RECT>& regions, bool gif) {
+    if (regions.empty()) return;
+    if (regions.size() == 1 || gif) {
+        RecorderStart(regions.front(), gif);
+        return;
+    }
+    if (g.active || g.busy) return;
+    g = {};
+    g.cfg = LoadRecCfg();
+    g.ffmpeg = FindFFmpeg();
+    g.gif = false;
+    g.followEnabled = false;
+    g.audioMode = wasapi_audio::ParseMode(g.cfg.audio);
+    g.audioMuted = false;
+    g.out = NewOutputPath(L"mp4");
+    g.base = TempDir() + L"zipshot_rec_" + std::to_wstring(GetCurrentProcessId()) + L"_";
+    DeleteFileW(LogPath().c_str());
+    ReleaseCaptureStaging();
+    const size_t limit = std::min<size_t>(regions.size(), 4);
+    for (size_t i = 0; i < limit; ++i) {
+        RECT cr = regions[i], cm{};
+        bool span = false;
+        if (!ResolveRecordingRegion(cr, cm, span)) continue;
+        Rec::CamSlot slot;
+        slot.r = cr;
+        slot.monitor = cm;
+        slot.spanMulti = span;
+        slot.outMp4 = MakeCamOutputPath(g.out, g.cams.size());
+        g.cams.push_back(std::move(slot));
+    }
+    if (g.cams.empty()) {
+        MessageBoxW(nullptr, Tr(L"Выберите область внутри экрана.", L"Select a region inside a display."), L"Zipshot", MB_ICONERROR);
+        return;
+    }
+    if (g.cams.size() == 1) {
+        RECT single = g.cams[0].r;
+        g = {};
+        RecorderStart(single, false);
+        return;
+    }
+    g.r = g.cams[0].r;
+    g.monitor = g.cams[0].monitor;
+    g.active = true;
+    g.state = RS_Waiting;
+    CreateUi();
+    if (g.cfg.autoStart) BeginStart();
 }
 
 void RecorderHotkey() {
@@ -1015,7 +1233,12 @@ void RecorderHotkey() {
 void RecorderPauseResume() {
     if (!g.active) return;
     if (g.state == RS_Recording) {
-        if (g.usingGpuNative && g.gpuRec) {
+        if (g.usingGpuNative && !g.cams.empty()) {
+            for (auto& cam : g.cams)
+                if (cam.gpuRec) cam.gpuRec->SetPaused(true);
+            if (g.audioRec) g.audioRec->SetPaused(true);
+            EndSegment(false);
+        } else if (g.usingGpuNative && g.gpuRec) {
             g.gpuRec->SetPaused(true);
             if (g.audioRec) g.audioRec->SetPaused(true);
             EndSegment(false);
@@ -1025,8 +1248,13 @@ void RecorderPauseResume() {
         g.state = RS_Paused;
         Redraw();
     } else if (g.state == RS_Paused) {
-        if (g.usingGpuNative && g.gpuRec) {
-            g.gpuRec->SetPaused(false);
+        if (g.usingGpuNative && (!g.cams.empty() || g.gpuRec)) {
+            if (!g.cams.empty()) {
+                for (auto& cam : g.cams)
+                    if (cam.gpuRec) cam.gpuRec->SetPaused(false);
+            } else if (g.gpuRec) {
+                g.gpuRec->SetPaused(false);
+            }
             if (g.audioRec && g.audioRec->Active()) {
                 g.audioRec->SetPaused(false);
             } else if (g.audioMode != wasapi_audio::Mode::None) {
@@ -1064,6 +1292,8 @@ void RecorderStop() {
     DestroyUi();
     std::vector<Proc> procs = g.closing;
     g.closing.clear();
+    auto cams = std::move(g.cams);
+    g.cams.clear();
     auto gpuRec = std::move(g.gpuRec);
     const bool usingGpuNative = g.usingGpuNative;
     g.usingGpuNative = false;
@@ -1083,6 +1313,49 @@ void RecorderStop() {
     }
     const double duration = g.recordedMs / 1000.0;
     try {
+    if (!cams.empty()) {
+        std::thread([cams = std::move(cams), audioSegs = std::move(audioSegs), ffmpeg, base, cfg, aborted]() mutable {
+            std::vector<bool> camOk(cams.size(), false);
+            std::vector<std::thread> stoppers;
+            stoppers.reserve(cams.size());
+            for (size_t i = 0; i < cams.size(); ++i) {
+                stoppers.emplace_back([&, i] {
+                    if (cams[i].gpuRec) camOk[i] = cams[i].gpuRec->Stop();
+                });
+            }
+            for (auto& th : stoppers) th.join();
+            std::vector<std::wstring> saved;
+            if (!aborted) {
+                for (size_t i = 0; i < cams.size(); ++i) {
+                    if (!camOk[i] || cams[i].tempMp4.empty()) continue;
+                    if (Finalize(ffmpeg, {cams[i].tempMp4}, audioSegs, cams[i].outMp4, false, true, cfg,
+                                 base + L"c" + std::to_wstring(i) + L"_")) {
+                        saved.push_back(cams[i].outMp4);
+                    }
+                }
+            }
+            for (const auto& cam : cams)
+                if (!cam.tempMp4.empty()) DeleteFileW(cam.tempMp4.c_str());
+            for (const auto& a : audioSegs) DeleteFileW(a.c_str());
+            RunOnMain([saved = std::move(saved), aborted] {
+                g.busy = false;
+                if (!saved.empty()) {
+                    CopyFileToClipboard(saved.front());
+                    PlayUiSound(S_TaskDone);
+                    wchar_t title[96];
+                    swprintf_s(title, Tr(L"Сохранено %zu синхр. видео", L"Saved %zu synced videos"), saved.size());
+                    ShowToast(nullptr, saved.front(), title);
+                    for (const auto& p : saved) MainWindowNotifyCapture(p);
+                } else if (!aborted) {
+                    PlayUiSound(S_Error);
+                    MessageBoxW(nullptr, (Tr(L"Запись не удалась. Лог: ", L"Recording failed. Log: ") + LogPath()).c_str(), L"Zipshot",
+                                MB_ICONERROR);
+                }
+                TrimMemory();
+            });
+        }).detach();
+        return;
+    }
     std::thread([=, cursorSamples = std::move(cursorSamples)] {
         bool gpuOk = true;
         if (gpuRec) gpuOk = gpuRec->Stop();

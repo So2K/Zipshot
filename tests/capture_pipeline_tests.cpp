@@ -144,6 +144,7 @@ void CopyFileToClipboard(const std::wstring&) { Forbidden(); }
 std::wstring FindFFmpeg() { Forbidden(); }
 bool RegionCapture(ImagePtr, RECT, Image&, RECT&) { Forbidden(); }
 bool SelectRegion(const Image&, RECT, RECT&, bool) { Forbidden(); }
+bool SelectRegions(const Image&, RECT, std::vector<RECT>&, bool) { Forbidden(); }
 bool DumpOverlayTest(const Image&, RECT, POINT, RECT, const std::wstring&) { Forbidden(); }
 bool ColorPickerTest(const std::wstring&) { Forbidden(); }
 HICON LoadAppIcon(int) { Forbidden(); }
@@ -157,6 +158,7 @@ bool ShowColorPicker(HWND, POINT, float[4]) { Forbidden(); }
 bool RecorderActive() { Forbidden(); }
 bool RecorderBusy() { Forbidden(); }
 void RecorderStart(RECT, bool) { Forbidden(); }
+void RecorderStartMulti(const std::vector<RECT>&, bool) { Forbidden(); }
 void RecorderStop() { Forbidden(); }
 bool ParseHotkeyText(const std::wstring&, UINT&, UINT&) { Forbidden(); }
 std::wstring HotkeyIniText(UINT, UINT) { Forbidden(); }
