@@ -6,6 +6,7 @@
 #include "updater.h"
 #include "video_editor.h"
 #include "settings_dialog.h"
+#include "tools.h"
 #include "gpu_recorder.h"
 #include <ole2.h>
 #include <comdef.h>
@@ -633,6 +634,7 @@ void Run(int cmd) {
     case C_Quit:
         // Finish owned encoding/copy work before exiting instead of orphaning an encoder.
         g_quitAfterSave = true;
+        tools::ShutdownTools();
         KillTimer(g_main, kTrayClickTimer);
         KillTimer(g_main, kUpdateCheckTimer);
         if (RecorderActive()) RecorderStop();
@@ -653,6 +655,13 @@ void Run(int cmd) {
         SetEnglish(cmd == C_LangEn);
         MainWindowRefresh();
         break;
+    case C_ToolQrScan: tools::RunQrScanScreen(); break;
+    case C_ToolQrGen: tools::RunQrGenerator(); break;
+    case C_ToolOcr: tools::RunOcrScreen(); break;
+    case C_ToolColorPicker: tools::RunColorPicker(); break;
+    case C_ToolRuler: tools::RunScreenRuler(); break;
+    case C_ToolPin: tools::RunPinScreen(); break;
+    case C_ToolHash: tools::RunHashCheck(); break;
     }
 }
 
@@ -679,6 +688,17 @@ void ShowMenu() {
     g_audioMenu = CreatePopupMenu();  // filled on WM_INITMENUPOPUP: listing devices runs ffmpeg
     AppendMenuW(g_audioMenu, MF_STRING | MF_GRAYED, 0, Tr(L"Поиск устройств...", L"Searching devices..."));
     AppendMenuW(m, MF_POPUP, (UINT_PTR)g_audioMenu, Tr(L"Источник звука", L"Audio source"));
+    HMENU toolsMenu = CreatePopupMenu();
+    AppendMenuW(toolsMenu, MF_STRING, C_ToolQrScan, Tr(L"Сканер QR-кодов (с экрана)", L"QR Code scanner (from screen)"));
+    AppendMenuW(toolsMenu, MF_STRING, C_ToolQrGen, Tr(L"Генератор QR-кодов...", L"QR Code generator..."));
+    AppendMenuW(toolsMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(toolsMenu, MF_STRING, C_ToolOcr, Tr(L"Распознать текст (OCR)", L"Recognize text (OCR)"));
+    AppendMenuW(toolsMenu, MF_STRING, C_ToolColorPicker, Tr(L"Пипетка с экрана", L"Screen color picker"));
+    AppendMenuW(toolsMenu, MF_STRING, C_ToolRuler, Tr(L"Линейка экрана", L"Screen ruler"));
+    AppendMenuW(toolsMenu, MF_STRING, C_ToolPin, Tr(L"Закрепить область на экране", L"Pin region to screen"));
+    AppendMenuW(toolsMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(toolsMenu, MF_STRING, C_ToolHash, Tr(L"Проверка хэшей файла...", L"File hash check..."));
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)toolsMenu, Tr(L"Инструменты", L"Tools"));
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (g_lastPath.empty() ? MF_GRAYED : 0), C_EditLast,
                 Tr(L"Редактировать последний", L"Edit last screenshot"));
@@ -772,6 +792,13 @@ int ParseCmd(const std::wstring& s) {
     if (s == L"--import-sharex") return C_ImportShareX;
     if (s == L"--quit") return C_Quit;
     if (s == L"--show-main") return C_ShowMain;
+    if (s == L"--qr") return C_ToolQrScan;
+    if (s == L"--qr-gen") return C_ToolQrGen;
+    if (s == L"--ocr") return C_ToolOcr;
+    if (s == L"--picker") return C_ToolColorPicker;
+    if (s == L"--ruler") return C_ToolRuler;
+    if (s == L"--pin") return C_ToolPin;
+    if (s == L"--hash") return C_ToolHash;
     return 0;
 }
 

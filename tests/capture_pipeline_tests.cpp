@@ -131,6 +131,19 @@ bool HasUpdate() { return false; }
 bool ReadyToApply() { return false; }
 std::wstring AvailableVersion() { return L""; }
 }  // namespace updater
+namespace tools {
+void RunQrScanScreen() { Forbidden(); }
+void RunQrScanImage(const std::wstring&) { Forbidden(); }
+void RunQrGenerator() { Forbidden(); }
+void RunOcrScreen() { Forbidden(); }
+void RunOcrImage(const std::wstring&) { Forbidden(); }
+void RunColorPicker() { Forbidden(); }
+void RunScreenRuler() { Forbidden(); }
+void RunPinScreen() { Forbidden(); }
+void RunPinImage(const std::wstring&) { Forbidden(); }
+void RunHashCheck(const std::wstring&) { Forbidden(); }
+void ShutdownTools() {}
+}  // namespace tools
 bool ImportShareXSettings(std::wstring&) { Forbidden(); }
 RECT VirtualScreen() { Forbidden(); }
 Image CaptureRect(RECT, bool) { Forbidden(); }

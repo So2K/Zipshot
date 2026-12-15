@@ -7,6 +7,7 @@
 #include "updater.h"
 #include "video_editor.h"
 #include "settings_dialog.h"
+#include "tools.h"
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shlobj.h>
@@ -40,13 +41,13 @@ const COLORREF kBg = RGB(39, 39, 39), kLightBg = RGB(46, 46, 46), kDarkBg = RGB(
                kHover = RGB(51, 51, 51), kAccent = RGB(0, 138, 255), kOk = RGB(80, 190, 80), kFail = RGB(222, 62, 62),
                kTile = RGB(46, 46, 46), kTileHover = RGB(56, 56, 56), kTileSel = RGB(52, 60, 70), kScroll = RGB(110, 110, 110);
 
-enum Act { A_None, A_Capture, A_AfterCapture, A_AppSettings, A_Settings, A_Hotkeys, A_Folder, A_Update, A_About };
+enum Act { A_None, A_Capture, A_Tools, A_AfterCapture, A_AppSettings, A_Settings, A_Hotkeys, A_Folder, A_Update, A_About };
 struct Item { const wchar_t* ru; const wchar_t* en; int icon; bool sub; Act act; };  // ru == nullptr: separator
 const Item kItems[] = {
     {L"Захват", L"Capture", 200, true, A_Capture},
     {L"Загрузка", L"Upload", 201, true, A_None},
     {L"Рабочие процессы", L"Workflows", 202, true, A_None},
-    {L"Инструменты", L"Tools", 203, true, A_None},
+    {L"Инструменты", L"Tools", 203, true, A_Tools},
     {nullptr, nullptr, 0, false, A_None},
     {L"Задачи после захвата", L"After capture tasks", 204, true, A_AfterCapture},
     {L"Задачи после загрузки", L"After upload tasks", 205, true, A_None},
@@ -88,9 +89,20 @@ const ToggleEntry kAfter[] = {
     {L"Показать уведомление", L"Show notification", L"AfterToast", true},
     {L"Открыть в редакторе", L"Open in image editor", L"AfterEditor", false},
 };
-constexpr UINT kCapBase = 1, kAfterBase = 20, kLangRu = 40, kLangEn = 41, kImport = 42, kOpenIni = 43, kAutostart = 44,
+struct ToolEntry { const wchar_t* ru; const wchar_t* en; int cmd; bool hideMain; };
+const ToolEntry kTools[] = {
+    {L"Сканер QR-кодов (с экрана)", L"QR Code scanner (from screen)", C_ToolQrScan, true},
+    {L"Генератор QR-кодов...", L"QR Code generator...", C_ToolQrGen, false},
+    {L"Распознать текст с экрана (OCR)", L"Recognize text (OCR)", C_ToolOcr, true},
+    {L"Пипетка с экрана", L"Screen color picker", C_ToolColorPicker, true},
+    {L"Линейка экрана (замер px)", L"Screen ruler", C_ToolRuler, true},
+    {L"Закрепить область на экране", L"Pin region to screen", C_ToolPin, true},
+    {L"Проверка хэшей файла...", L"File hash check...", C_ToolHash, false},
+};
+constexpr UINT kCapBase = 1, kAfterBase = 20, kToolBase = 60, kLangRu = 40, kLangEn = 41, kImport = 42, kOpenIni = 43, kAutostart = 44,
                kSound = 45, kAutoUpdate = 46, kCheckUpdate = 47, kInstallUpdate = 48;
-enum : UINT { M_Open = 100, M_Editor, M_CopyImage, M_CopyFile, M_CopyPath, M_ShowFolder, M_Delete, M_Combine, M_CursorFollow };
+enum : UINT { M_Open = 100, M_Editor, M_CopyImage, M_CopyFile, M_CopyPath, M_ShowFolder, M_Delete, M_Combine, M_CursorFollow,
+              M_ScanQr, M_OcrImage, M_PinImage };
 constexpr UINT_PTR kTimerRun = 1, kTimerFlash = 2;
 constexpr size_t kMaxThumbs = 64;
 constexpr UINT kSearch = 400, kPaste = 401, kNewest = 402, kOldest = 403, kUpdatePill = 404, kFilterBase = 410;
@@ -1536,7 +1548,12 @@ HMENU BuildTileMenu(const Entry& e, bool multi) {
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     }
     AppendMenuW(m, MF_STRING, M_Open, Tr(L"Открыть", L"Open"));
-    if (e.kind == K_Image) AppendMenuW(m, MF_STRING, M_Editor, Tr(L"Открыть в редакторе", L"Open in editor"));
+    if (e.kind == K_Image) {
+        AppendMenuW(m, MF_STRING, M_Editor, Tr(L"Открыть в редакторе", L"Open in editor"));
+        AppendMenuW(m, MF_STRING, M_ScanQr, Tr(L"Сканировать QR-код", L"Scan QR code"));
+        AppendMenuW(m, MF_STRING, M_OcrImage, Tr(L"Распознать текст (OCR)", L"Recognize text (OCR)"));
+        AppendMenuW(m, MF_STRING, M_PinImage, Tr(L"Закрепить на экране", L"Pin to screen"));
+    }
     if (e.kind == K_Mp4) {
         const bool track = HasCursorTrack(e);
         AppendMenuW(m, MF_STRING | (!track || g_cursorRenderBusy.load() || RecorderActive() || RecorderBusy() ? MF_GRAYED : 0), M_CursorFollow,
@@ -1573,6 +1590,9 @@ void TileMenu(int i, POINT screen) {
     case M_Combine: CombineDialog(); break;
     case M_Open: ShellOpen(e.path); break;
     case M_Editor: OpenInEditor(e.path); break;
+    case M_ScanQr: tools::RunQrScanImage(e.path); break;
+    case M_OcrImage: tools::RunOcrImage(e.path); break;
+    case M_PinImage: tools::RunPinImage(e.path); break;
     case M_CopyImage: CopyImage(e.path); break;
     case M_CopyFile: CopyFileToClipboard(e.path); break;
     case M_CopyPath: CopyPathText(e.path); break;
@@ -1610,6 +1630,11 @@ void ShowSubmenu(int i) {
             mi.dwTypeData = (LPWSTR)Tr(kCapture[k].ru, kCapture[k].en);
             mi.hbmpItem = Icon(kCapture[k].icon).normal;
             InsertMenuItemW(m, k, TRUE, &mi);
+        }
+    } else if (kItems[i].act == A_Tools) {
+        for (UINT k = 0; k < std::size(kTools); ++k) {
+            if (k == 2 || k == 6) AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(m, MF_STRING, kToolBase + k, Tr(kTools[k].ru, kTools[k].en));
         }
     } else if (kItems[i].act == A_AppSettings) {
         HMENU lang = CreatePopupMenu();
@@ -1656,6 +1681,10 @@ void ShowSubmenu(int i) {
     if (id >= kCapBase && id < kCapBase + std::size(kCapture)) {
         const CaptureEntry& c = kCapture[id - kCapBase];
         ScheduleCommand(c.cmd, c.restore);
+    } else if (id >= kToolBase && id < kToolBase + std::size(kTools)) {
+        const ToolEntry& t = kTools[id - kToolBase];
+        if (t.hideMain) ScheduleCommand(t.cmd, false);
+        else RunCommand(t.cmd);
     } else if (id >= kAfterBase && id < kAfterBase + std::size(kAfter)) {
         const ToggleEntry& t = kAfter[id - kAfterBase];
         SetSettingBool(t.key, !GetSettingBool(t.key, t.def));
@@ -1681,6 +1710,7 @@ void ShowSubmenu(int i) {
 void Activate(int i) {
     switch (kItems[i].act) {
     case A_Capture:
+    case A_Tools:
     case A_AfterCapture: ShowSubmenu(i); break;
     case A_AppSettings: OpenSettingsDialog(ST_General); break;
     case A_Settings: OpenSettingsDialog(ST_Capture); break;
