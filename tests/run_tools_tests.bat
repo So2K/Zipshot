@@ -10,10 +10,11 @@ call "%ZIPSHOT_VS%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 :toolchain_ready
 cd /d "%~dp0\.."
 if not exist build\tests mkdir build\tests
-cl /nologo /O2 /W3 /EHsc /std:c++20 /utf-8 /MT /DUNICODE /D_UNICODE ^
+if not exist build\zxing.lib call third_party\build_zxing.bat || exit /b 1
+cl /nologo /O2 /W3 /EHsc /std:c++20 /Zc:__cplusplus /utf-8 /MT /DUNICODE /D_UNICODE /Ithird_party\zxing-cpp\core\src ^
    tests\tools_tests.cpp src\tools.cpp ^
-   third_party\quirc\quirc.c third_party\quirc\decode.c third_party\quirc\identify.c third_party\quirc\version_db.c third_party\qrcodegen\qrcodegen.c ^
+   third_party\qrcodegen\qrcodegen.c build\zxing.lib ^
    /Fobuild\tests\ /Fe:build\tests\tools_tests.exe ^
-   /link user32.lib gdi32.lib shell32.lib comdlg32.lib dwmapi.lib bcrypt.lib runtimeobject.lib || exit /b 1
+   /link user32.lib gdi32.lib shell32.lib comdlg32.lib dwmapi.lib bcrypt.lib runtimeobject.lib ole32.lib windowscodecs.lib || exit /b 1
 build\tests\tools_tests.exe
 exit /b %errorlevel%

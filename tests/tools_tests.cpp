@@ -1,4 +1,6 @@
 #include "../src/tools.h"
+#include <wincodec.h>
+#include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -73,7 +75,37 @@ static Image RenderTextImage(const wchar_t* text, int w, int h) {
     return img;
 }
 
-int main() {
+static bool LoadImageWic(const std::wstring& path, Image& out) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    Microsoft::WRL::ComPtr<IWICImagingFactory> fac;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac)))) return false;
+    Microsoft::WRL::ComPtr<IWICBitmapDecoder> dec;
+    if (FAILED(fac->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec))) return false;
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(dec->GetFrame(0, &frame))) return false;
+    Microsoft::WRL::ComPtr<IWICFormatConverter> conv;
+    if (FAILED(fac->CreateFormatConverter(&conv))) return false;
+    if (FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) return false;
+    UINT w = 0, h = 0;
+    conv->GetSize(&w, &h);
+    out.w = (int)w; out.h = (int)h;
+    out.px.resize((size_t)w * h);
+    if (FAILED(conv->CopyPixels(nullptr, w * 4, (UINT)(out.px.size() * 4), (BYTE*)out.px.data()))) return false;
+    return true;
+}
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc >= 3 && wcscmp(argv[1], L"--decode") == 0) {
+        Image img;
+        if (!LoadImageWic(argv[2], img)) {
+            std::fwprintf(stderr, L"LOAD_FAIL %s\n", argv[2]);
+            return 2;
+        }
+        auto res = tools::DecodeQrFromImage(img);
+        std::wprintf(L"COUNT=%zu\n", res.size());
+        for (const auto& r : res) std::wprintf(L"DECODED=%s\n", r.text.c_str());
+        return res.empty() ? 1 : 0;
+    }
     // 1. Standard URL QR roundtrip
     {
         const std::wstring payload = L"https://github.com/So2K/Zipshot";

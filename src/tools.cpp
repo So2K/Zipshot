@@ -20,8 +20,9 @@
 #include <set>
 #include <thread>
 
+#include "ReadBarcode.h"
+
 extern "C" {
-#include "../third_party/quirc/quirc.h"
 #include "../third_party/qrcodegen/qrcodegen.h"
 }
 
@@ -190,39 +191,29 @@ bool BrowseImageFile(HWND owner, std::wstring& outPath) {
 }
 
 // ============================================================================
-// 1. PURE QR CODE DECODER (quirc) & GENERATOR (qrcodegen)
+// 1. PURE QR & BARCODE DECODER (ZXing-C++ v2.3.0) & GENERATOR (qrcodegen)
 // ============================================================================
 
-void DecodeGrayBuffer(const uint8_t* gray, int w, int h, std::set<std::wstring>& seen, std::vector<QrResult>& out) {
+void RunZxingPass(const uint8_t* gray, int w, int h, ZXing::Binarizer binarizer,
+                  std::set<std::wstring>& seen, std::vector<QrResult>& out) {
     if (!gray || w < 16 || h < 16 || w > 8192 || h > 8192) return;
-    quirc* q = quirc_new();
-    if (!q) return;
-    if (quirc_resize(q, w, h) == 0) {
-        int qw = 0, qh = 0;
-        uint8_t* buf = quirc_begin(q, &qw, &qh);
-        if (buf && qw == w && qh == h) {
-            std::memcpy(buf, gray, (size_t)w * h);
-            quirc_end(q);
-            const int count = quirc_count(q);
-            for (int i = 0; i < count; ++i) {
-                quirc_code code{};
-                quirc_data data{};
-                quirc_extract(q, i, &code);
-                quirc_decode_error_t err = quirc_decode(&code, &data);
-                if (err == QUIRC_ERROR_DATA_ECC) {
-                    quirc_flip(&code);
-                    err = quirc_decode(&code, &data);
-                }
-                if (err == QUIRC_SUCCESS && data.payload_len > 0) {
-                    std::wstring text = Utf8ToWide((const char*)data.payload, (size_t)data.payload_len);
-                    if (!text.empty() && seen.insert(text).second) {
-                        out.push_back({std::move(text), data.version, data.ecc_level});
-                    }
-                }
-            }
+    ZXing::ImageView view(gray, w, h, ZXing::ImageFormat::Lum);
+    ZXing::ReaderOptions opts;
+    opts.setTryHarder(true);
+    opts.setTryRotate(true);
+    opts.setTryInvert(true);
+    opts.setTryDownscale(true);
+    opts.setBinarizer(binarizer);
+    auto barcodes = ZXing::ReadBarcodes(view, opts);
+    for (const auto& bc : barcodes) {
+        if (!bc.isValid()) continue;
+        std::string utf8 = bc.text();
+        if (utf8.empty()) continue;
+        std::wstring text = Utf8ToWide(utf8.data(), utf8.size());
+        if (!text.empty() && seen.insert(text).second) {
+            out.push_back({std::move(text), 0, 0});
         }
     }
-    quirc_destroy(q);
 }
 
 std::vector<uint8_t> PadGray(const std::vector<uint8_t>& src, int w, int h, int pad, uint8_t fill, int& outW, int& outH) {
@@ -235,18 +226,42 @@ std::vector<uint8_t> PadGray(const std::vector<uint8_t>& src, int w, int h, int 
     return dst;
 }
 
-std::vector<uint8_t> Upscale2xGray(const std::vector<uint8_t>& src, int w, int h, int& outW, int& outH) {
-    outW = w * 2;
-    outH = h * 2;
+std::vector<uint8_t> BilinearUpscaleGray(const std::vector<uint8_t>& src, int w, int h, int factor, int& outW, int& outH) {
+    outW = w * factor;
+    outH = h * factor;
     std::vector<uint8_t> dst((size_t)outW * outH);
+    const double inv = 1.0 / factor;
     for (int y = 0; y < outH; ++y) {
-        int sy = std::min(h - 1, y / 2);
-        const uint8_t* srow = src.data() + (size_t)sy * w;
+        double fy = (y + 0.5) * inv - 0.5;
+        int y0 = std::clamp((int)std::floor(fy), 0, h - 1);
+        int y1 = std::min(h - 1, y0 + 1);
+        double wy = std::clamp(fy - y0, 0.0, 1.0);
+        const uint8_t* r0 = src.data() + (size_t)y0 * w;
+        const uint8_t* r1 = src.data() + (size_t)y1 * w;
         uint8_t* drow = dst.data() + (size_t)y * outW;
-        for (int x = 0; x < w; ++x) {
-            uint8_t v = srow[x];
-            drow[x * 2] = v;
-            drow[x * 2 + 1] = v;
+        for (int x = 0; x < outW; ++x) {
+            double fx = (x + 0.5) * inv - 0.5;
+            int x0 = std::clamp((int)std::floor(fx), 0, w - 1);
+            int x1 = std::min(w - 1, x0 + 1);
+            double wx = std::clamp(fx - x0, 0.0, 1.0);
+            double top = r0[x0] * (1.0 - wx) + r0[x1] * wx;
+            double bot = r1[x0] * (1.0 - wx) + r1[x1] * wx;
+            drow[x] = (uint8_t)std::clamp((int)std::lround(top * (1.0 - wy) + bot * wy), 0, 255);
+        }
+    }
+    return dst;
+}
+
+std::vector<uint8_t> SharpenGray(const std::vector<uint8_t>& src, int w, int h) {
+    std::vector<uint8_t> dst = src;
+    for (int y = 1; y < h - 1; ++y) {
+        const uint8_t* up = src.data() + (size_t)(y - 1) * w;
+        const uint8_t* cur = src.data() + (size_t)y * w;
+        const uint8_t* dn = src.data() + (size_t)(y + 1) * w;
+        uint8_t* out = dst.data() + (size_t)y * w;
+        for (int x = 1; x < w - 1; ++x) {
+            int val = 5 * cur[x] - up[x] - dn[x] - cur[x - 1] - cur[x + 1];
+            out[x] = (uint8_t)std::clamp(val, 0, 255);
         }
     }
     return dst;
@@ -267,26 +282,36 @@ std::vector<QrResult> DecodeQrFromImage(const Image& img) {
 
     std::set<std::wstring> seen;
     int pw = 0, ph = 0;
-    // Pass 1: native resolution + quiet zone (fixes tightly-cropped QR codes).
+    // Pass 1: native resolution + quiet zone padding, LocalAverage binarizer (best for normal, rounded, logo, & dark QR).
     auto padded = PadGray(gray, img.w, img.h, 16, 255, pw, ph);
-    DecodeGrayBuffer(padded.data(), pw, ph, seen, results);
+    RunZxingPass(padded.data(), pw, ph, ZXing::Binarizer::LocalAverage, seen, results);
 
-    // Pass 2: inverted polarity (dark-mode QR codes: light modules on dark background).
+    // Pass 2: GlobalHistogram binarizer (handles low-contrast / colored / stylized QR codes).
     if (results.empty()) {
-        std::vector<uint8_t> inv(padded.size());
-        for (size_t i = 0; i < padded.size(); ++i) inv[i] = (uint8_t)(255 - padded[i]);
-        DecodeGrayBuffer(inv.data(), pw, ph, seen, results);
+        RunZxingPass(padded.data(), pw, ph, ZXing::Binarizer::GlobalHistogram, seen, results);
     }
 
-    // Pass 3 & 4: 2x upscale for small/dense QR codes (normal & inverted).
+    // Pass 3: 2x bilinear upscale + sharpen (handles blurry scrcpy/phone-mirror, small, and dotted QR codes).
     if (results.empty() && img.w <= 2048 && img.h <= 2048) {
         int uw = 0, uh = 0;
-        auto up = Upscale2xGray(gray, img.w, img.h, uw, uh);
-        auto upPad = PadGray(up, uw, uh, 24, 255, pw, ph);
-        DecodeGrayBuffer(upPad.data(), pw, ph, seen, results);
+        auto up = BilinearUpscaleGray(gray, img.w, img.h, 2, uw, uh);
+        auto sharp = SharpenGray(up, uw, uh);
+        auto upPad = PadGray(sharp, uw, uh, 24, 255, pw, ph);
+        RunZxingPass(upPad.data(), pw, ph, ZXing::Binarizer::LocalAverage, seen, results);
         if (results.empty()) {
-            for (uint8_t& v : upPad) v = (uint8_t)(255 - v);
-            DecodeGrayBuffer(upPad.data(), pw, ph, seen, results);
+            RunZxingPass(upPad.data(), pw, ph, ZXing::Binarizer::GlobalHistogram, seen, results);
+        }
+    }
+
+    // Pass 4: 3x bilinear upscale + sharpen for very tiny QR codes (< 600px).
+    if (results.empty() && img.w <= 600 && img.h <= 600) {
+        int uw = 0, uh = 0;
+        auto up = BilinearUpscaleGray(gray, img.w, img.h, 3, uw, uh);
+        auto sharp = SharpenGray(up, uw, uh);
+        auto upPad = PadGray(sharp, uw, uh, 32, 255, pw, ph);
+        RunZxingPass(upPad.data(), pw, ph, ZXing::Binarizer::LocalAverage, seen, results);
+        if (results.empty()) {
+            RunZxingPass(upPad.data(), pw, ph, ZXing::Binarizer::GlobalHistogram, seen, results);
         }
     }
     return results;
@@ -843,12 +868,14 @@ QrStudioState* EnsureQrStudio() {
         reg = true;
     }
     auto* st = new QrStudioState();
-    const int W = 680, H = 370;
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    RECT wr{0, 0, 664, 342};
+    AdjustWindowRectEx(&wr, style, FALSE, 0);
+    const int W = wr.right - wr.left, H = wr.bottom - wr.top;
     int sx = (GetSystemMetrics(SM_CXSCREEN) - W) / 2;
     int sy = (GetSystemMetrics(SM_CYSCREEN) - H) / 2;
     st->hwnd = CreateWindowExW(0, L"ZipshotQrStudio", Tr(L"Zipshot — QR-коды (Сканер и Генератор)", L"Zipshot — QR Code Scanner & Generator"),
-                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                               sx, sy, W, H, nullptr, nullptr, g_inst, st);
+                               style, sx, sy, W, H, nullptr, nullptr, g_inst, st);
     if (!st->hwnd) { delete st; return nullptr; }
     ApplyDarkTitleBar(st->hwnd);
     st->font = MakeUiFont(14);
@@ -980,12 +1007,14 @@ OcrWndState* EnsureOcrWindow() {
         reg = true;
     }
     auto* st = new OcrWndState();
-    const int W = 580, H = 360;
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    RECT wr{0, 0, 564, 330};
+    AdjustWindowRectEx(&wr, style, FALSE, 0);
+    const int W = wr.right - wr.left, H = wr.bottom - wr.top;
     int sx = (GetSystemMetrics(SM_CXSCREEN) - W) / 2;
     int sy = (GetSystemMetrics(SM_CYSCREEN) - H) / 2;
     st->hwnd = CreateWindowExW(0, L"ZipshotOcrWnd", Tr(L"Zipshot — Распознавание текста (OCR)", L"Zipshot — Text Recognition (OCR)"),
-                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                               sx, sy, W, H, nullptr, nullptr, g_inst, st);
+                               style, sx, sy, W, H, nullptr, nullptr, g_inst, st);
     if (!st->hwnd) { delete st; return nullptr; }
     ApplyDarkTitleBar(st->hwnd);
     st->font = MakeUiFont(14);
@@ -1786,13 +1815,15 @@ void RunHashCheck(const std::wstring& initialPath) {
         reg = true;
     }
     auto* st = new HashWndState();
-    const int W = 640, H = 290;
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    RECT wr{0, 0, 628, 250};
+    AdjustWindowRectEx(&wr, style, FALSE, WS_EX_ACCEPTFILES);
+    const int W = wr.right - wr.left, H = wr.bottom - wr.top;
     int sx = (GetSystemMetrics(SM_CXSCREEN) - W) / 2;
     int sy = (GetSystemMetrics(SM_CYSCREEN) - H) / 2;
     st->hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, L"ZipshotHashWnd",
                                Tr(L"Zipshot — Проверка хэшей файла", L"Zipshot — File Hash Check"),
-                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                               sx, sy, W, H, nullptr, nullptr, g_inst, st);
+                               style, sx, sy, W, H, nullptr, nullptr, g_inst, st);
     if (!st->hwnd) { delete st; return; }
     ApplyDarkTitleBar(st->hwnd);
     st->font = MakeUiFont(14);
